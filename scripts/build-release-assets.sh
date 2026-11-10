@@ -104,7 +104,7 @@ archive_dir "$work_dir/installer" "$output_dir/remnanode-native-installer_${tag}
 
 source_stage="$work_dir/source"
 mkdir -p "$source_stage"
-git -C "$git_root" archive "$treeish" | tar -xf - -C "$source_stage"
+git -C "$git_root" -c tar.umask=0022 archive "$treeish" | tar -xf - -C "$source_stage"
 archive_dir "$source_stage" "$output_dir/remnaplus-alpine-node-source-${tag}.tar.gz" "remnaplus-alpine-node-${tag}"
 
 (
