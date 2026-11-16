@@ -3,11 +3,15 @@ package snihealth
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -17,6 +21,7 @@ type ResolvedAddress struct {
 }
 
 type TLSObservation struct {
+	FailureKind          string
 	HandshakeSucceeded   bool
 	Authorized           bool
 	AuthorizationError   string
@@ -139,6 +144,28 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 	}
 	checks = append(checks, newCheck("public-address", StatusPass, publicValues, "At least one resolved destination address is public."))
 
+	attempts := 1
+	var retry *addressProbe
+	hasSelected := false
+	for index := range probes {
+		p := &probes[index]
+		if p.tcpOK && p.xray != nil && p.xray.HandshakeSucceeded && validTLSSample(p.tls) {
+			hasSelected = true
+		}
+		if retry == nil && p.tcpOK && p.xray != nil && p.xray.HandshakeSucceeded && p.tls != nil && p.tls.FailureKind == "transport" {
+			retry = p
+		}
+	}
+	if !hasSelected && retry != nil {
+		observation := e.adapters.TLS(ctx, retry.resolved.Address, target.NormalizedSNI, target.Port, e.limits.NativeTimeout)
+		retry.tls = &observation
+		attempts++
+		if validTLSSample(retry.tls) {
+			retry.address.Status = StatusPass
+			retry.address.Error = nil
+		}
+	}
+
 	reachable := make([]string, 0)
 	xraySuccess := 0
 	xrayUnavailable := false
@@ -149,6 +176,7 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 	var selectedTLS *TLSObservation
 	for index := range probes {
 		probe := &probes[index]
+		addresses[index] = probe.address
 		if probe.tcpOK {
 			reachable = append(reachable, probe.resolved.Address)
 		}
@@ -180,6 +208,43 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 			selectedTLS = probe.tls
 		}
 	}
+	latencies := make([]int, 0, 3)
+	var rejectedSample *TLSObservation
+	if selected != nil && selected.tls.LatencyMS != nil {
+		latencies = append(latencies, *selected.tls.LatencyMS)
+	}
+	for selected != nil && len(latencies) < 3 && attempts < 4 {
+		observation := e.adapters.TLS(ctx, selected.resolved.Address, target.NormalizedSNI, target.Port, e.limits.NativeTimeout)
+		attempts++
+		if validTLSSample(&observation) {
+			if observation.LatencyMS != nil {
+				latencies = append(latencies, *observation.LatencyMS)
+			}
+		} else if observation.FailureKind != "transport" {
+			rejectedSample = &observation
+			selectedTLS = &observation
+			break
+		}
+	}
+	nativeStatus := StatusFail
+	nativeReason := "No native TLS handshake completed."
+	if len(tlsVersions) > 0 && rejectedSample == nil {
+		nativeStatus = StatusPass
+		nativeReason = "Native TLS handshake completed."
+	} else if selectedTLS != nil && selectedTLS.Error != "" {
+		nativeReason = selectedTLS.Error
+	}
+	checks = append(checks, newCheck("tls-handshake", nativeStatus, len(tlsVersions), nativeReason))
+	versionStatus := StatusUnavailable
+	versionReason := "TLS version was not observed because the handshake did not complete."
+	if contains(tlsVersions, "TLSv1.3") {
+		versionStatus = StatusPass
+		versionReason = "TLS 1.3 was negotiated."
+	}
+	if selectedTLS != nil && ((selectedTLS.Protocol != "" && selectedTLS.Protocol != "TLSv1.3") || selectedTLS.FailureKind == "protocol") {
+		versionStatus = StatusFail
+		versionReason = "TLS 1.3 was not negotiated."
+	}
 	checks = append(checks, newCheck("tcp-reachability", passWhen(len(reachable) > 0), reachable, conditionalReason(len(reachable) > 0, "At least one public destination address accepted TCP connections.", "No public destination address accepted a TCP connection.")))
 	xrayStatus := passWhen(xraySuccess > 0)
 	if xraySuccess == 0 && xrayUnavailable {
@@ -188,7 +253,7 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 	checks = append(checks,
 		newCheck("xray-capability", xrayStatus, xraySuccess, conditionalReason(xraySuccess > 0, "Xray tls ping completed successfully.", firstXrayError(probes))),
 		newCheck("xray-handshake", xrayStatus, xraySuccess, conditionalReason(xraySuccess > 0, "Xray completed the SNI handshake.", "Xray did not complete the SNI handshake.")),
-		newCheck("tls-version", passWhen(contains(tlsVersions, "TLSv1.3")), tlsVersions, conditionalReason(contains(tlsVersions, "TLSv1.3"), "TLS 1.3 was negotiated.", "TLS 1.3 was not negotiated.")),
+		newCheck("tls-version", versionStatus, tlsVersions, versionReason),
 	)
 	alpnOK := len(alpns) == 0 || contains(alpns, "h2") || contains(alpns, "http/1.1")
 	alpnStatus := StatusPass
@@ -198,22 +263,12 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 	checks = append(checks, newCheck("alpn", alpnStatus, alpns, conditionalReason(alpnOK, "An accepted or empty ALPN was negotiated.", "The negotiated ALPN is non-standard for this probe.")))
 	checks = append(checks, e.securityChecks(target, selectedXray, selectedTLS)...)
 
-	latencies := make([]int, 0, 3)
-	if selected != nil && selected.tls.LatencyMS != nil {
-		latencies = append(latencies, *selected.tls.LatencyMS)
-		for sample := 0; sample < 2; sample++ {
-			observation := e.adapters.TLS(ctx, selected.resolved.Address, target.NormalizedSNI, target.Port, e.limits.NativeTimeout)
-			if observation.HandshakeSucceeded && observation.LatencyMS != nil {
-				latencies = append(latencies, *observation.LatencyMS)
-			}
-		}
-	}
 	median := medianInt(latencies)
 	jitter := rangeInt(latencies)
 	checks = append(checks,
-		newCheck("tls-samples", passWhen(len(latencies) == 3), len(latencies), fmt.Sprintf("Collected %d complete TLS sample(s).", len(latencies))),
-		newCheck("latency", metricStatus(len(latencies), median, e.limits.LatencyWarningMS), nullableInt(median), metricReason("Median TLS handshake latency", median)),
-		newCheck("jitter", metricStatus(len(latencies), jitter, e.limits.JitterWarningMS), nullableInt(jitter), metricReason("TLS jitter", jitter)),
+		newCheck("tls-samples", sampleStatus(len(latencies)), len(latencies), fmt.Sprintf("Collected %d complete TLS sample(s).", len(latencies))),
+		newCheck("latency", metricStatus(len(latencies), median, e.limits.LatencyWarningMS), nullableInt(median), sampleMetricReason("Median TLS handshake latency", median, len(latencies))),
+		newCheck("jitter", metricStatus(len(latencies), jitter, e.limits.JitterWarningMS), nullableInt(jitter), sampleMetricReason("TLS jitter", jitter, len(latencies))),
 	)
 	coverageWarning := omitted > 0
 	for _, address := range addresses {
@@ -302,11 +357,23 @@ func (e *ProbeEngine) securityChecks(target Target, xray *XrayResult, observatio
 	authorized := observation != nil && observation.Authorized
 	valid := observation != nil && observation.CertificateValidFrom != nil && observation.CertificateValidTo != nil && !e.now().Before(*observation.CertificateValidFrom) && !e.now().After(*observation.CertificateValidTo)
 	covered := observation != nil && certificateCovers(observation.CertificateNames, target.NormalizedSNI)
+	trustStatus := passWhen(authorized)
+	if observation == nil || (!observation.HandshakeSucceeded && len(observation.CertificateNames) == 0 && observation.FailureKind != "certificate") {
+		trustStatus = StatusUnavailable
+	}
+	validityStatus := passWhen(valid)
+	if observation == nil || observation.CertificateValidFrom == nil || observation.CertificateValidTo == nil {
+		validityStatus = StatusUnavailable
+	}
+	sanStatus := passWhen(covered)
+	if observation == nil || len(observation.CertificateNames) == 0 {
+		sanStatus = StatusUnavailable
+	}
 	return []Check{
 		newCheck("key-exchange", keyStatus, nullableString(keyExchange), conditionalReason(keyStatus == StatusPass, "A supported key exchange was negotiated.", "A supported key exchange was not reported.")),
-		newCheck("certificate-trust", passWhen(authorized), authorizationValue(observation), conditionalReason(authorized, "The certificate chains to the node trust store.", "The certificate is not trusted.")),
-		newCheck("certificate-validity", passWhen(valid), certificateWindow(observation), conditionalReason(valid, "The certificate is currently within its validity dates.", "The certificate is expired, not yet valid, or missing validity dates.")),
-		newCheck("certificate-san", passWhen(covered), certificateNames(observation), conditionalReason(covered, "The certificate SAN covers the configured SNI.", "The certificate SAN does not cover the configured SNI.")),
+		newCheck("certificate-trust", trustStatus, authorizationValue(observation), conditionalReason(authorized, "The certificate chains to the node trust store.", conditionalReason(trustStatus == StatusUnavailable, "Certificate trust was not observed because the handshake did not complete.", "The certificate is not trusted."))),
+		newCheck("certificate-validity", validityStatus, certificateWindow(observation), conditionalReason(valid, "The certificate is currently within its validity dates.", conditionalReason(validityStatus == StatusUnavailable, "Certificate validity dates were not observed.", "The certificate is expired or not yet valid."))),
+		newCheck("certificate-san", sanStatus, certificateNames(observation), conditionalReason(covered, "The certificate SAN covers the configured SNI.", conditionalReason(sanStatus == StatusUnavailable, "Certificate SAN was not observed.", "The certificate SAN does not cover the configured SNI."))),
 	}
 }
 
@@ -322,7 +389,7 @@ func (e *ProbeEngine) finish(target Target, checks []Check, addresses []Address,
 	warning := false
 	var firstProblem *string
 	for _, item := range checks {
-		if item.Status == StatusUnavailable {
+		if item.Status == StatusUnavailable && item.ID != "latency" && item.ID != "jitter" {
 			unavailable = true
 		}
 		if item.Status == StatusFail && item.ID != "jitter" && item.ID != "latency" && item.ID != "tls-samples" {
@@ -387,17 +454,17 @@ func nativeTLSProbe(ctx context.Context, address, hostname string, port int, tim
 	dialer := &net.Dialer{Timeout: timeout}
 	rawConnection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address, fmt.Sprint(port)))
 	if err != nil {
-		return TLSObservation{Error: err.Error(), AuthorizationError: err.Error()}
+		return TLSObservation{Error: err.Error(), AuthorizationError: err.Error(), FailureKind: classifyTLSFailure(err)}
 	}
 	connection := tls.Client(rawConnection, &tls.Config{
 		ServerName: hostname, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"},
 	})
 	defer connection.Close()
 	if err := connection.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return TLSObservation{Error: err.Error(), AuthorizationError: err.Error()}
+		return TLSObservation{Error: err.Error(), AuthorizationError: err.Error(), FailureKind: classifyTLSFailure(err)}
 	}
 	if err := connection.HandshakeContext(ctx); err != nil {
-		return TLSObservation{Error: err.Error(), AuthorizationError: err.Error()}
+		return TLSObservation{Error: err.Error(), AuthorizationError: err.Error(), FailureKind: classifyTLSFailure(err)}
 	}
 	state := connection.ConnectionState()
 	latency := int(time.Since(started).Round(time.Millisecond) / time.Millisecond)
@@ -489,7 +556,7 @@ func rangeInt(values []int) *int {
 }
 func metricStatus(samples int, value *int, warning int) CheckStatus {
 	if samples < 3 || value == nil {
-		return StatusFail
+		return StatusUnavailable
 	}
 	if *value > warning {
 		return StatusWarning
@@ -560,3 +627,36 @@ func hasStatus(checks []Check, status CheckStatus) bool {
 	return false
 }
 func textPtr(value string) *string { return &value }
+
+func validTLSSample(observation *TLSObservation) bool {
+	return observation != nil && observation.HandshakeSucceeded && observation.Authorized && observation.Protocol == "TLSv1.3"
+}
+func sampleStatus(count int) CheckStatus {
+	if count == 3 {
+		return StatusPass
+	}
+	return StatusWarning
+}
+func sampleMetricReason(label string, value *int, count int) string {
+	if count < 3 {
+		return fmt.Sprintf("Insufficient TLS samples (%d/3); %s", count, metricReason(label, value))
+	}
+	return metricReason(label, value)
+}
+func classifyTLSFailure(err error) string {
+	var certError *tls.CertificateVerificationError
+	var invalid x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	var authority x509.UnknownAuthorityError
+	if errors.As(err, &certError) || errors.As(err, &invalid) || errors.As(err, &hostname) || errors.As(err, &authority) {
+		return "certificate"
+	}
+	var netError net.Error
+	if (errors.As(err, &netError) && netError.Timeout()) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return "transport"
+	}
+	if strings.Contains(err.Error(), "tls:") {
+		return "protocol"
+	}
+	return "other"
+}

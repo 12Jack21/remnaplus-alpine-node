@@ -183,3 +183,45 @@ func checkStatus(result Result, id string) CheckStatus {
 	}
 	return ""
 }
+
+func TestTransientSamplingAndSecurityRejection(t *testing.T) {
+	timeout := TLSObservation{Error: "TLS handshake timeout", FailureKind: "transport"}
+	for _, scenario := range []struct {
+		name     string
+		results  []TLSObservation
+		verdict  Verdict
+		attempts int
+	}{
+		{"retry", []TLSObservation{healthyTLS(14), timeout, healthyTLS(10), healthyTLS(14)}, VerdictUsable, 4},
+		{"initial retry", []TLSObservation{timeout, healthyTLS(14), healthyTLS(10), healthyTLS(14)}, VerdictUsable, 4},
+		{"partial", []TLSObservation{healthyTLS(14), healthyTLS(10), timeout, timeout}, VerdictWarning, 4},
+		{"timeout", []TLSObservation{timeout, timeout}, VerdictUnusable, 2},
+		{"certificate", []TLSObservation{healthyTLS(14), {Error: "certificate expired", FailureKind: "certificate"}}, VerdictUnusable, 2},
+		{"protocol", []TLSObservation{healthyTLS(14), {Error: "TLS protocol rejected", FailureKind: "protocol"}}, VerdictUnusable, 2},
+		{"zero latency", []TLSObservation{healthyTLS(0), healthyTLS(0), healthyTLS(0)}, VerdictUsable, 3},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			adapters := healthyAdapters()
+			attempts := 0
+			adapters.TLS = func(context.Context, string, string, int, time.Duration) TLSObservation {
+				item := scenario.results[attempts]
+				attempts++
+				return item
+			}
+			result := NewProbeEngine(adapters, DefaultProbeLimits(), nil).Probe(context.Background(), healthyTarget())
+			if result.Verdict != scenario.verdict || attempts != scenario.attempts {
+				t.Fatalf("verdict=%s attempts=%d", result.Verdict, attempts)
+			}
+			if scenario.name == "partial" && (checkStatus(result, "latency") != StatusUnavailable || checkStatus(result, "jitter") != StatusUnavailable) {
+				t.Fatal("partial metrics must be unavailable")
+			}
+			if scenario.name == "timeout" {
+				for _, id := range []string{"tls-version", "certificate-trust", "certificate-validity", "certificate-san"} {
+					if checkStatus(result, id) != StatusUnavailable {
+						t.Fatalf("%s was fabricated", id)
+					}
+				}
+			}
+		})
+	}
+}
