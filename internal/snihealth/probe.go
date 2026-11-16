@@ -216,11 +216,15 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 	for selected != nil && len(latencies) < 3 && attempts < 4 {
 		observation := e.adapters.TLS(ctx, selected.resolved.Address, target.NormalizedSNI, target.Port, e.limits.NativeTimeout)
 		attempts++
-		if validTLSSample(&observation) {
+		rejectedCertificate := observation.HandshakeSucceeded &&
+			(!certificateCovers(observation.CertificateNames, target.NormalizedSNI) ||
+				(observation.CertificateValidFrom != nil && observation.CertificateValidTo != nil &&
+					(e.now().Before(*observation.CertificateValidFrom) || e.now().After(*observation.CertificateValidTo))))
+		if validTLSSample(&observation) && !rejectedCertificate {
 			if observation.LatencyMS != nil {
 				latencies = append(latencies, *observation.LatencyMS)
 			}
-		} else if observation.FailureKind != "transport" {
+		} else if rejectedCertificate || observation.FailureKind != "transport" {
 			rejectedSample = &observation
 			selectedTLS = &observation
 			break
@@ -228,7 +232,7 @@ func (e *ProbeEngine) probe(ctx context.Context, target Target) Result {
 	}
 	nativeStatus := StatusFail
 	nativeReason := "No native TLS handshake completed."
-	if len(tlsVersions) > 0 && rejectedSample == nil {
+	if len(tlsVersions) > 0 && (rejectedSample == nil || rejectedSample.HandshakeSucceeded) {
 		nativeStatus = StatusPass
 		nativeReason = "Native TLS handshake completed."
 	} else if selectedTLS != nil && selectedTLS.Error != "" {

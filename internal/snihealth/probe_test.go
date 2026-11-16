@@ -188,6 +188,11 @@ func TestTransientSamplingAndSecurityRejection(t *testing.T) {
 	timeout := TLSObservation{Error: "TLS handshake timeout", FailureKind: "transport"}
 	missingSan := healthyTLS(14)
 	missingSan.CertificateNames = nil
+	wrongSan := healthyTLS(14)
+	wrongSan.CertificateNames = []string{"unrelated.example"}
+	expired := healthyTLS(14)
+	expiredAt := time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC)
+	expired.CertificateValidTo = &expiredAt
 	for _, scenario := range []struct {
 		name     string
 		results  []TLSObservation
@@ -201,7 +206,10 @@ func TestTransientSamplingAndSecurityRejection(t *testing.T) {
 		{"certificate", []TLSObservation{healthyTLS(14), {Error: "certificate expired", FailureKind: "certificate"}}, VerdictUnusable, 2},
 		{"protocol", []TLSObservation{healthyTLS(14), {Error: "TLS protocol rejected", FailureKind: "protocol"}}, VerdictUnusable, 2},
 		{"zero latency", []TLSObservation{healthyTLS(0), healthyTLS(0), healthyTLS(0)}, VerdictUsable, 3},
-		{"missing SAN", []TLSObservation{missingSan, missingSan, missingSan}, VerdictUnusable, 3},
+		{"missing SAN", []TLSObservation{missingSan, missingSan}, VerdictUnusable, 2},
+		{"later missing SAN", []TLSObservation{healthyTLS(14), missingSan, healthyTLS(14)}, VerdictUnusable, 2},
+		{"later wrong SAN", []TLSObservation{healthyTLS(14), wrongSan, healthyTLS(14)}, VerdictUnusable, 2},
+		{"later expired certificate", []TLSObservation{healthyTLS(14), expired, healthyTLS(14)}, VerdictUnusable, 2},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			adapters := healthyAdapters()
