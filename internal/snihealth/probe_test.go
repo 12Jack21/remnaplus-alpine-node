@@ -186,6 +186,8 @@ func checkStatus(result Result, id string) CheckStatus {
 
 func TestTransientSamplingAndSecurityRejection(t *testing.T) {
 	timeout := TLSObservation{Error: "TLS handshake timeout", FailureKind: "transport"}
+	missingSan := healthyTLS(14)
+	missingSan.CertificateNames = nil
 	for _, scenario := range []struct {
 		name     string
 		results  []TLSObservation
@@ -199,6 +201,7 @@ func TestTransientSamplingAndSecurityRejection(t *testing.T) {
 		{"certificate", []TLSObservation{healthyTLS(14), {Error: "certificate expired", FailureKind: "certificate"}}, VerdictUnusable, 2},
 		{"protocol", []TLSObservation{healthyTLS(14), {Error: "TLS protocol rejected", FailureKind: "protocol"}}, VerdictUnusable, 2},
 		{"zero latency", []TLSObservation{healthyTLS(0), healthyTLS(0), healthyTLS(0)}, VerdictUsable, 3},
+		{"missing SAN", []TLSObservation{missingSan, missingSan, missingSan}, VerdictUnusable, 3},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			adapters := healthyAdapters()
@@ -208,7 +211,7 @@ func TestTransientSamplingAndSecurityRejection(t *testing.T) {
 				attempts++
 				return item
 			}
-			result := NewProbeEngine(adapters, DefaultProbeLimits(), nil).Probe(context.Background(), healthyTarget())
+			result := NewProbeEngine(adapters, DefaultProbeLimits(), func() time.Time { return time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC) }).Probe(context.Background(), healthyTarget())
 			if result.Verdict != scenario.verdict || attempts != scenario.attempts {
 				t.Fatalf("verdict=%s attempts=%d", result.Verdict, attempts)
 			}

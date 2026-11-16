@@ -366,7 +366,7 @@ func (e *ProbeEngine) securityChecks(target Target, xray *XrayResult, observatio
 		validityStatus = StatusUnavailable
 	}
 	sanStatus := passWhen(covered)
-	if observation == nil || len(observation.CertificateNames) == 0 {
+	if observation == nil || (!observation.HandshakeSucceeded && len(observation.CertificateNames) == 0) {
 		sanStatus = StatusUnavailable
 	}
 	return []Check{
