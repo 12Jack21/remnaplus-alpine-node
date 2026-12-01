@@ -7,11 +7,50 @@ import (
 	"time"
 )
 
-func TestParseJSONResultAggregatesNonLoopbackInterfaces(t *testing.T) {
+func TestParseJSONResultAggregatesRenamedInterfacePredecessors(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
 	result, err := ParseJSONResult([]byte(vnstatFixture(now)), ParseOptions{
+		DefaultInterface:  "eth7",
+		MaxAge:            time.Hour,
+		Now:               now,
+		RequireCurrentDay: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Error != nil {
+		t.Fatalf("error = %q, want nil", *result.Error)
+	}
+	want := &Snapshot{
+		Daily: []DailyEntry{
+			{Date: Date{Day: 17, Month: 7, Year: 2026}, RX: 20, TX: 10, Timestamp: int64Ptr(1784246400)},
+			{Date: Date{Day: 18, Month: 7, Year: 2026}, RX: 300, TX: 120, Timestamp: int64Ptr(1784332800)},
+		},
+		TotalBytes: 4200,
+	}
+	if !reflect.DeepEqual(result.Snapshot, want) {
+		t.Fatalf("snapshot = %#v, want %#v", result.Snapshot, want)
+	}
+}
+
+func TestParseJSONResultExcludesConcurrentNonDefaultInterfaces(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
+	raw, _ := json.Marshal(map[string]any{"interfaces": []any{
+		vnstatInterface("ens3", now.Add(-time.Hour), []any{
+			vnstatDay(18, 100, 50, 1784332800),
+			vnstatDay(17, 20, 10, 1784246400),
+		}, 1000, 500),
+		vnstatInterface("eth7", now, []any{vnstatDay(18, 200, 70, 1784332800)}, 2000, 700),
+		vnstatInterface("eth8", now, []any{
+			vnstatDay(18, 800, 400, 1784332800),
+			vnstatDay(17, 900, 300, 1784246400),
+		}, 9000, 3000),
+	}})
+	result, err := ParseJSONResult(raw, ParseOptions{
 		DefaultInterface:  "eth7",
 		MaxAge:            time.Hour,
 		Now:               now,
@@ -116,7 +155,7 @@ func TestParseJSONResultUsesLoopbackOnlyAsFallback(t *testing.T) {
 func vnstatFixture(updatedAt time.Time) string {
 	raw, _ := json.Marshal(map[string]any{"interfaces": []any{
 		vnstatInterface("lo", updatedAt, []any{vnstatDay(18, 1, 2, 1784332800)}, 10, 20),
-		vnstatInterface("ens3", updatedAt, []any{
+		vnstatInterface("ens3", updatedAt.Add(-time.Hour), []any{
 			vnstatDay(18, 100, 50, 1784332800),
 			vnstatDay(17, 20, 10, 1784246400),
 		}, 1000, 500),

@@ -85,15 +85,7 @@ func ParseJSONResult(raw []byte, options ParseOptions) (Result, error) {
 		}
 	}
 
-	selected := make([]parsedInterface, 0, len(interfaces))
-	for _, item := range interfaces {
-		if !item.loopback {
-			selected = append(selected, item)
-		}
-	}
-	if len(selected) == 0 {
-		selected = interfaces
-	}
+	selected := selectInterfaces(interfaces, defaultInterface)
 
 	if options.RequireCurrentDay {
 		calendarEntries := aggregateDaily(selected)
@@ -199,6 +191,81 @@ func aggregateDaily(interfaces []parsedInterface) []DailyEntry {
 		result = append(result, byDate[key])
 	}
 	return result
+}
+
+func dailyRange(item parsedInterface) (int, int, bool) {
+	if len(item.daily) == 0 {
+		return 0, 0, false
+	}
+	first := 0
+	last := 0
+	for index, entry := range item.daily {
+		key := entry.Date.Year*10000 + entry.Date.Month*100 + entry.Date.Day
+		if index == 0 || key < first {
+			first = key
+		}
+		if index == 0 || key > last {
+			last = key
+		}
+	}
+	return first, last, true
+}
+
+func selectInterfaces(
+	interfaces []parsedInterface,
+	defaultInterface *parsedInterface,
+) []parsedInterface {
+	nonLoopback := make([]parsedInterface, 0, len(interfaces))
+	for _, item := range interfaces {
+		if !item.loopback {
+			nonLoopback = append(nonLoopback, item)
+		}
+	}
+	if defaultInterface == nil {
+		if len(nonLoopback) > 0 {
+			return nonLoopback
+		}
+		return interfaces
+	}
+
+	earliestKey, _, defaultHasDaily := dailyRange(*defaultInterface)
+	if !defaultHasDaily {
+		return []parsedInterface{*defaultInterface}
+	}
+
+	selected := []parsedInterface{*defaultInterface}
+	candidates := make([]parsedInterface, 0, len(nonLoopback))
+	for _, item := range nonLoopback {
+		if item.name != defaultInterface.name {
+			if _, _, hasDaily := dailyRange(item); hasDaily {
+				candidates = append(candidates, item)
+			}
+		}
+	}
+	sort.SliceStable(candidates, func(left, right int) bool {
+		_, leftLast, _ := dailyRange(candidates[left])
+		_, rightLast, _ := dailyRange(candidates[right])
+		if leftLast != rightLast {
+			return leftLast < rightLast
+		}
+		return candidates[left].updatedAt.Before(candidates[right].updatedAt)
+	})
+
+	for _, candidate := range candidates {
+		firstKey, lastKey, _ := dailyRange(candidate)
+		updatedEarlier := candidate.updatedOkay &&
+			defaultInterface.updatedOkay &&
+			candidate.updatedAt.Before(defaultInterface.updatedAt)
+		if lastKey >= earliestKey && !(lastKey == earliestKey && updatedEarlier) {
+			continue
+		}
+		selected = append(selected, candidate)
+		if firstKey < earliestKey {
+			earliestKey = firstKey
+		}
+	}
+
+	return selected
 }
 
 func hasCurrentSourceDay(entries []DailyEntry, now time.Time) bool {
