@@ -32,6 +32,7 @@ func (m *Manager) HandlerAddVlessUser(ctx context.Context, tag, username, uuid, 
 		return xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
+	m.recordTouchedUser(tag, username)
 	return api.AddVlessUser(ctx, tag, username, uuid, flow, level)
 }
 
@@ -41,6 +42,7 @@ func (m *Manager) HandlerAddTrojanUser(ctx context.Context, tag, username, passw
 		return xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
+	m.recordTouchedUser(tag, username)
 	return api.AddTrojanUser(ctx, tag, username, password, level)
 }
 
@@ -50,6 +52,7 @@ func (m *Manager) HandlerAddShadowsocksUser(ctx context.Context, tag, username, 
 		return xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
+	m.recordTouchedUser(tag, username)
 	return api.AddShadowsocksUser(ctx, tag, username, password, cipherType, ivCheck, level)
 }
 
@@ -59,6 +62,7 @@ func (m *Manager) HandlerAddShadowsocks2022User(ctx context.Context, tag, userna
 		return xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
+	m.recordTouchedUser(tag, username)
 	return api.AddShadowsocks2022User(ctx, tag, username, key, level)
 }
 
@@ -68,6 +72,7 @@ func (m *Manager) HandlerAddHysteriaUser(ctx context.Context, tag, username, aut
 		return xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
+	m.recordTouchedUser(tag, username)
 	return api.AddHysteriaUser(ctx, tag, username, auth, level)
 }
 
@@ -86,6 +91,7 @@ func (m *Manager) HandlerRemoveUser(ctx context.Context, tag, username string) x
 		return xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
+	m.recordTouchedUser(tag, username)
 	return api.RemoveUser(ctx, tag, username)
 }
 

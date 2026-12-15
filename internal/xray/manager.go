@@ -72,6 +72,11 @@ type Manager struct {
 	inboundHashes           map[string]*HashedSet
 	inboundTags             map[string]struct{}
 	process                 *processState
+
+	// touchedMu guards touchedSinceStart: (tag, user) pairs changed after the last full
+	// start, mirrored on disk so RestoreOnBoot never replays stale clients.
+	touchedMu         sync.Mutex
+	touchedSinceStart map[string]struct{}
 }
 
 type processState struct {
@@ -339,7 +344,39 @@ func (m *Manager) persistStartRequest(req StartRequest) {
 		log.Printf("warning: save persisted xray config: %v", err)
 		return
 	}
+	// The saved request is now the Panel's full current list; earlier changes are in it.
+	m.resetTouchedUsers()
 	log.Printf("persisted xray config to %s", filepath.Join(m.dataDir, persistedStartFile))
+}
+
+// recordTouchedUser notes that the Panel changed a user on an inbound after the last full
+// start, so a reboot does not restore that user's entry from last-start.json.
+func (m *Manager) recordTouchedUser(tag, username string) {
+	if tag == "" || username == "" {
+		return
+	}
+	key := tag + "\x00" + username
+	m.touchedMu.Lock()
+	defer m.touchedMu.Unlock()
+	if _, seen := m.touchedSinceStart[key]; seen {
+		return
+	}
+	if m.touchedSinceStart == nil {
+		m.touchedSinceStart = make(map[string]struct{})
+	}
+	m.touchedSinceStart[key] = struct{}{}
+	if err := appendTouchedUser(m.dataDir, tag, username); err != nil {
+		log.Printf("warning: record user change for reboot restore: %v", err)
+	}
+}
+
+func (m *Manager) resetTouchedUsers() {
+	m.touchedMu.Lock()
+	defer m.touchedMu.Unlock()
+	m.touchedSinceStart = nil
+	if err := clearTouchedUsers(m.dataDir); err != nil {
+		log.Printf("warning: clear user change log: %v", err)
+	}
 }
 
 func (m *Manager) flushPersistedStart() {
@@ -373,6 +410,7 @@ func (m *Manager) Stop(clearPersist bool) StopResponse {
 		if clearErr := clearPersistedStart(m.dataDir); clearErr != nil {
 			log.Printf("warning: clear persisted xray config: %v", clearErr)
 		}
+		m.resetTouchedUsers()
 	}
 	return StopResponse{IsStopped: err == nil}
 }
@@ -398,6 +436,15 @@ func (m *Manager) RestoreOnBoot(ctx context.Context) {
 	if req == nil {
 		log.Printf("no persisted xray config at %s (Panel must xray/start once before reboot auto-restore)", filepath.Join(m.dataDir, persistedStartFile))
 		return
+	}
+	touched, err := loadTouchedUsers(m.dataDir)
+	if err != nil {
+		// Without the change log the saved clients cannot be trusted; wait for the Panel.
+		log.Printf("warning: load user change log, not restoring rw-core: %v", err)
+		return
+	}
+	if dropped := stripTouchedClients(req.XrayConfig, touched); dropped > 0 {
+		log.Printf("restore: dropped %d client entries changed after the last Panel start; the Panel re-adds current users", dropped)
 	}
 
 	const maxAttempts = 10
