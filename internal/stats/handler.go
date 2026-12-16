@@ -11,6 +11,7 @@ import (
 
 	"github.com/12Jack21/remnaplus-alpine-node/internal/system"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/tcpstats"
+	nodeversion "github.com/12Jack21/remnaplus-alpine-node/internal/version"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/xtls"
 )
 
@@ -77,7 +78,9 @@ type systemStatsResponse struct {
 			ReportsCount int `json:"reportsCount"`
 		} `json:"torrentBlocker"`
 	} `json:"plugins"`
-	System struct {
+	// Release tag of this binary, so Panel sees upgrades that never trigger a node start.
+	Release *string `json:"release,omitempty"`
+	System  struct {
 		Info           system.Info              `json:"info"`
 		ListeningPorts []tcpstats.ListeningPort `json:"listeningPorts"`
 		Stats          system.Stats             `json:"stats"`
@@ -97,6 +100,7 @@ func (s *Service) HandleGetSystemStats(w http.ResponseWriter, write writeJSONFn)
 
 	var resp systemStatsResponse
 	resp.XrayInfo = xrayInfo
+	resp.Release = nodeversion.ReleaseTag()
 	if s.reportsCounter != nil {
 		resp.Plugins.TorrentBlocker.ReportsCount = s.reportsCounter.ReportsCount()
 	}

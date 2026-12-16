@@ -70,7 +70,8 @@ func TestHandleGetSystemStatsReturnsHostTelemetryWhenOffline(t *testing.T) {
 	}
 	var body struct {
 		Response struct {
-			XrayInfo any `json:"xrayInfo"`
+			XrayInfo any     `json:"xrayInfo"`
+			Release  *string `json:"release"`
 			System   struct {
 				Info struct {
 					CPUs int `json:"cpus"`
@@ -91,6 +92,9 @@ func TestHandleGetSystemStatsReturnsHostTelemetryWhenOffline(t *testing.T) {
 	}
 	if body.Response.System.Info.CPUs < 1 {
 		t.Fatalf("cpus = %d, want host info", body.Response.System.Info.CPUs)
+	}
+	if body.Response.Release == nil || (*body.Response.Release)[0] != 'v' {
+		t.Fatalf("release = %v, want the v-prefixed binary release", body.Response.Release)
 	}
 }
 
