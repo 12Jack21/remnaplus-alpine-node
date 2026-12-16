@@ -9,6 +9,7 @@
     "openrc",
     "plugin-api",
     "reality-sni",
+    "release-tag",
     "systemd",
     "tcp-history",
     "vision-ip-rules",

@@ -125,6 +125,8 @@ type NodeInformation struct {
 	Version            *string `json:"version"`
 	// Selectable Xray cores; omitted when this node cannot switch cores.
 	AvailableXrayVersions []string `json:"availableXrayVersions,omitempty"`
+	// Release tag of this binary (v1.0.16); the panel compares it with its recommended tag.
+	Release *string `json:"release,omitempty"`
 }
 
 type StopResponse struct {
@@ -796,6 +798,7 @@ func (m *Manager) startResponse(isStarted bool, message *string) StartResponse {
 			AccountingSnapshot:    true,
 			Version:               stringPtr(nodeversion.ReportedNodeVersion()),
 			AvailableXrayVersions: m.coreLoader.availableCoreVersions(),
+			Release:               nodeversion.ReleaseTag(),
 		},
 		System: system.GetSnapshot(),
 	}

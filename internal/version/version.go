@@ -26,6 +26,19 @@ func ReportedNodeVersion() string {
 	return ContractVersion
 }
 
+// ReleaseTag returns the release tag reported to Panel (v-prefixed Version), or nil
+// when Version is empty.
+func ReleaseTag() *string {
+	v := strings.TrimSpace(Version)
+	if v == "" {
+		return nil
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	return &v
+}
+
 func String() string {
 	return fmt.Sprintf("remnaplus-alpine-node %s (contract %s)", Version, ReportedNodeVersion())
 }
