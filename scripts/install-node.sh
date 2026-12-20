@@ -356,9 +356,30 @@ install_dependencies() {
     ca-certificates curl tar gzip unzip iproute2 nftables procps vnstat
 }
 
+# vnStat drops samples above MaxBandwidth, and virtio NICs report no speed, so it
+# falls back to 1000 Mbit and loses multi-Gbit bursts. Keep 0 (no limit) or any
+# explicit value of at least 10000. Prints "changed" when the file was rewritten.
+ensure_vnstat_max_bandwidth() {
+  local conf="${1:-/etc/vnstat.conf}" current tmp
+  [ -f "$conf" ] || : > "$conf"
+  current="$(awk '$1 == "MaxBandwidth" { value = $2 } END { print value }' "$conf")"
+  case "$current" in
+    '' | *[!0-9]*) ;;
+    *) if [ "$current" -eq 0 ] || [ "$current" -ge 10000 ]; then return 0; fi ;;
+  esac
+  tmp="$conf.remnaplus.$$"
+  awk '/^[[:space:]]*[;#]?[[:space:]]*MaxBandwidth[[:space:]]/ { if (!done) print "MaxBandwidth 10000"; done = 1; next }
+    { print }
+    END { if (!done) print "MaxBandwidth 10000" }' "$conf" > "$tmp"
+  cat "$tmp" > "$conf"
+  rm -f "$tmp"
+  echo changed
+}
+
 setup_vnstat() {
   step "配置主机 vnStat"
   if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] set MaxBandwidth 10000 in /etc/vnstat.conf"
     echo "[dry-run] systemctl enable --now vnstat"
     echo "[dry-run] verify default-route interface is tracked and current"
     return 0
@@ -369,7 +390,12 @@ setup_vnstat() {
     echo "找不到默认路由网卡，无法配置 vnStat。" >&2
     exit 1
   fi
+  local bandwidth_result
+  bandwidth_result="$(ensure_vnstat_max_bandwidth /etc/vnstat.conf)"
   systemctl enable --now vnstat.service
+  if [ "$bandwidth_result" = changed ]; then
+    systemctl restart vnstat.service
+  fi
   if ! vnstat --iflist 2>/dev/null | tr ' ' '\n' | grep -Fxq "$interface"; then
     vnstat --add -i "$interface"
     systemctl restart vnstat.service

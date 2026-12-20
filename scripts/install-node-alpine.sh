@@ -563,9 +563,30 @@ setup_secret_file() {
   prompt_secret_key
 }
 
+# vnStat drops samples above MaxBandwidth, and virtio NICs report no speed, so it
+# falls back to 1000 Mbit and loses multi-Gbit bursts. Keep 0 (no limit) or any
+# explicit value of at least 10000. Prints "changed" when the file was rewritten.
+ensure_vnstat_max_bandwidth() {
+  local conf="${1:-/etc/vnstat.conf}" current tmp
+  [ -f "$conf" ] || : > "$conf"
+  current="$(awk '$1 == "MaxBandwidth" { value = $2 } END { print value }' "$conf")"
+  case "$current" in
+    '' | *[!0-9]*) ;;
+    *) if [ "$current" -eq 0 ] || [ "$current" -ge 10000 ]; then return 0; fi ;;
+  esac
+  tmp="$conf.remnaplus.$$"
+  awk '/^[[:space:]]*[;#]?[[:space:]]*MaxBandwidth[[:space:]]/ { if (!done) print "MaxBandwidth 10000"; done = 1; next }
+    { print }
+    END { if (!done) print "MaxBandwidth 10000" }' "$conf" > "$tmp"
+  cat "$tmp" > "$conf"
+  rm -f "$tmp"
+  echo changed
+}
+
 setup_vnstat() {
   step vnstat
   if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] set MaxBandwidth 10000 in /etc/vnstat.conf"
     echo "[dry-run] rc-update add vnstat default"
     echo "[dry-run] rc-service vnstat restart"
     echo "[dry-run] ip route show default"
@@ -579,6 +600,8 @@ setup_vnstat() {
   fi
 
   rc-update add "$service_name" default
+  # The restart below (after vnstat --add) loads the new limit.
+  ensure_vnstat_max_bandwidth /etc/vnstat.conf >/dev/null
 
   local iface=""
   iface="$(ip route show default 2>/dev/null | awk '($1 == "default") {for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"

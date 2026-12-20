@@ -99,4 +99,30 @@ if PATH="$tmp/bin:$PATH" RNL_BINARY_SHA256="$(printf 'a%.0s' {1..64})" \
 fi
 grep -q '1-65535' "$tmp/invalid.out"
 
+# Both native installers raise vnStat's 1000 Mbit fallback and keep 0 or larger limits.
+for script in "$installer" "${repo_root}/scripts/install-node-alpine.sh"; do
+  fn="$(sed -n '/^ensure_vnstat_max_bandwidth() {$/,/^}$/p' "$script")"
+  [ -n "$fn" ] || { echo "missing ensure_vnstat_max_bandwidth in ${script}" >&2; exit 1; }
+  eval "$fn"
+  check_bandwidth() {
+    local before="$1" expected="$2" changed="$3" conf="$tmp/vnstat.conf" out
+    rm -f "$conf"
+    [ "$before" = '<none>' ] || printf '%b' "$before" > "$conf"
+    out="$(ensure_vnstat_max_bandwidth "$conf")"
+    [ "$(cat "$conf")" = "$(printf '%b' "$expected")" ] || {
+      echo "${script}: unexpected vnstat.conf for '${before}': $(cat "$conf")" >&2
+      exit 1
+    }
+    [ "$out" = "$changed" ] || { echo "${script}: '${before}' reported '${out}'" >&2; exit 1; }
+  }
+  check_bandwidth '<none>' 'MaxBandwidth 10000' changed
+  check_bandwidth 'Interface ""\n;MaxBandwidth 1000\n' 'Interface ""\nMaxBandwidth 10000' changed
+  check_bandwidth 'MaxBandwidth 1000\n' 'MaxBandwidth 10000' changed
+  check_bandwidth 'MaxBandwidth 0\n' 'MaxBandwidth 0' ''
+  check_bandwidth 'MaxBandwidth 40000\n' 'MaxBandwidth 40000' ''
+  unset -f ensure_vnstat_max_bandwidth
+done
+require "$installer" 'bandwidth_result="\$\(ensure_vnstat_max_bandwidth /etc/vnstat.conf\)"'
+require "${repo_root}/scripts/install-node-alpine.sh" 'ensure_vnstat_max_bandwidth /etc/vnstat.conf'
+
 echo "Debian installer contract passed"
