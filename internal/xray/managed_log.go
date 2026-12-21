@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -13,7 +14,12 @@ import (
 const (
 	managedAccessLogName = "access.log"
 	managedErrorLogName  = "error.log"
+
+	logFailureReportInterval = time.Minute
 )
+
+// A variable so tests do not have to wait.
+var logReopenInterval = time.Second
 
 type managedLogPump struct {
 	pipePath string
@@ -65,7 +71,8 @@ func (p *managedLogPump) start(activePath string) error {
 	}
 	go func() {
 		defer close(p.done)
-		defer writer.Close()
+		output := &resilientLogOutput{path: activePath, writer: writer}
+		defer output.close()
 		defer os.Remove(p.pipePath)
 		defer syscall.Close(fd)
 		buffer := make([]byte, 64*1024)
@@ -78,9 +85,7 @@ func (p *managedLogPump) start(activePath string) error {
 			}
 			n, readErr := syscall.Read(fd, buffer)
 			if n > 0 {
-				if _, writeErr := writer.Write(buffer[:n]); writeErr != nil {
-					return
-				}
+				output.write(buffer[:n])
 			}
 			if readErr != nil {
 				if errors.Is(readErr, syscall.EAGAIN) || errors.Is(readErr, syscall.EWOULDBLOCK) {
@@ -104,6 +109,50 @@ func (p *managedLogPump) start(activePath string) error {
 		}
 	}()
 	return nil
+}
+
+// resilientLogOutput drops log data while the disk refuses it instead of ending the pump. A
+// stopped pump would leave Xray writing into a pipe that nobody reads.
+type resilientLogOutput struct {
+	path       string
+	writer     *segmentedLogWriter
+	openedAt   time.Time
+	reportedAt time.Time
+}
+
+func (o *resilientLogOutput) write(data []byte) {
+	if o.writer == nil {
+		if time.Since(o.openedAt) < logReopenInterval {
+			return
+		}
+		o.openedAt = time.Now()
+		// Opening also finishes a rotation that failed halfway.
+		writer, err := openSegmentedLogWriter(o.path, maxLogSize)
+		if err != nil {
+			o.report(err)
+			return
+		}
+		o.writer = writer
+	}
+	if _, err := o.writer.Write(data); err != nil {
+		o.report(err)
+		o.close()
+	}
+}
+
+func (o *resilientLogOutput) report(err error) {
+	if time.Since(o.reportedAt) < logFailureReportInterval {
+		return
+	}
+	o.reportedAt = time.Now()
+	log.Printf("warning: dropping Xray log lines for %s: %v", o.path, err)
+}
+
+func (o *resilientLogOutput) close() {
+	if o.writer != nil {
+		_ = o.writer.Close()
+		o.writer = nil
+	}
 }
 
 func (p *managedLogPump) close() {

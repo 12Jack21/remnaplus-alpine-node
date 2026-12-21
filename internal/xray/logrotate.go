@@ -158,12 +158,13 @@ func (w *segmentedLogWriter) seal(today string) error {
 	if _, err = journal.Write(journalBytes); err == nil {
 		err = journal.Sync()
 	}
-	closeErr := journal.Close()
-	if err != nil {
-		return err
+	if closeErr := journal.Close(); err == nil {
+		err = closeErr
 	}
-	if closeErr != nil {
-		return closeErr
+	if err != nil {
+		// A half-written journal would stop every later open from recovering.
+		_ = os.Remove(journalPath)
+		return err
 	}
 	if err := syncDirectory(filepath.Dir(w.path)); err != nil {
 		return err

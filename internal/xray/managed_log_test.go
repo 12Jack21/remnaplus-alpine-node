@@ -73,3 +73,44 @@ func TestManagedLogPumpKeepsLinesWrittenJustBeforeStop(t *testing.T) {
 		}
 	}
 }
+
+// A full disk or an unwritable path must not end the pump: Xray keeps writing into the pipe.
+func TestResilientLogOutputRecoversAfterWriteFailure(t *testing.T) {
+	previous := logReopenInterval
+	logReopenInterval = 0
+	t.Cleanup(func() { logReopenInterval = previous })
+
+	path := filepath.Join(t.TempDir(), "access.log")
+	writer, err := openSegmentedLogWriter(path, maxLogSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := &resilientLogOutput{path: path, writer: writer}
+	output.write([]byte("before\n"))
+
+	_ = writer.file.Close() // The next write fails, as it does after a failed rotation.
+	output.write([]byte("lost\n"))
+	if output.writer != nil {
+		t.Fatal("the failed writer was kept")
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	output.write([]byte("lost too\n"))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".moved", path); err != nil {
+		t.Fatal(err)
+	}
+
+	output.write([]byte("after\n"))
+	output.close()
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "before\nafter\n" {
+		t.Fatalf("active data=%q err=%v", data, err)
+	}
+}
