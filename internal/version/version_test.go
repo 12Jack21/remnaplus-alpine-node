@@ -45,7 +45,7 @@ func TestStringIncludesBothVersions(t *testing.T) {
 }
 
 func TestReleaseVersionIsCurrentPatch(t *testing.T) {
-	if Version != "1.0.17" {
-		t.Fatalf("Version = %q, want 1.0.17", Version)
+	if Version != "1.0.18" {
+		t.Fatalf("Version = %q, want 1.0.18", Version)
 	}
 }
