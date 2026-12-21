@@ -89,7 +89,9 @@ func (p *managedLogPump) start(activePath string) error {
 					}
 					select {
 					case <-p.stop:
-						return
+						// Lines written since the last read are still in the pipe: read once more.
+						stopping = true
+						continue
 					case <-time.After(20 * time.Millisecond):
 						continue
 					}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestConfigureManagedLogPathsOnlyRewritesRecognizedDestinations(t *testing.T) {
@@ -44,5 +45,31 @@ func TestManagedLogPumpDrainsIntoActiveFile(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "access.log"))
 	if err != nil || string(data) != "managed line\n" {
 		t.Fatalf("active data=%q err=%v", data, err)
+	}
+}
+
+// Xray's last lines arrive while the pump sleeps after an empty read, right before it is stopped.
+func TestManagedLogPumpKeepsLinesWrittenJustBeforeStop(t *testing.T) {
+	for attempt := 0; attempt < 20; attempt++ {
+		dir := t.TempDir()
+		pipe := filepath.Join(dir, ".access.log.pipe")
+		pump := &managedLogPump{pipePath: pipe, stop: make(chan struct{}), done: make(chan struct{})}
+		if err := pump.start(filepath.Join(dir, "access.log")); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if _, err := fd.Write([]byte("last line\n")); err != nil {
+			t.Fatal(err)
+		}
+		_ = fd.Close()
+		pump.close()
+		data, err := os.ReadFile(filepath.Join(dir, "access.log"))
+		if err != nil || string(data) != "last line\n" {
+			t.Fatalf("attempt %d: active data=%q err=%v", attempt, data, err)
+		}
 	}
 }
