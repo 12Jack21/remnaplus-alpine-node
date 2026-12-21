@@ -216,3 +216,15 @@ func TestHandleGetUsersIPListGRPCError(t *testing.T) {
 		t.Fatalf("users = %+v, want empty", body.Response.Users)
 	}
 }
+
+type spliceProvider struct{ offlineSysStatsProvider }
+
+func (spliceProvider) SpliceEnabled() bool { return false }
+
+func TestHandleGetSystemStatsReportsSpliceChoice(t *testing.T) {
+	rec := httptest.NewRecorder()
+	stats.NewService(spliceProvider{}, nil).HandleGetSystemStats(rec, writeTestJSON)
+	if !strings.Contains(rec.Body.String(), `"spliceEnabled":false`) {
+		t.Fatalf("splice choice missing: %s", rec.Body.String())
+	}
+}

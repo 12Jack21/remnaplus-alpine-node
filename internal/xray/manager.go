@@ -54,6 +54,7 @@ type Manager struct {
 	disableHashCheck bool
 	lowMemory        bool
 	warpProbePort    int
+	spliceEnabled    bool
 	torrentBlocker   TorrentBlockerConfigProvider
 	coreLoader       *coreLoader
 	geodataLoader    *geodataLoader
@@ -99,6 +100,8 @@ type StartRequest struct {
 type StartInternals struct {
 	ForceRestart bool       `json:"forceRestart"`
 	Hashes       ConfigHash `json:"hashes"`
+	// Kernel splice choice; nil keeps the current one (older dashboards omit it).
+	SpliceEnabled *bool `json:"spliceEnabled,omitempty"`
 }
 
 type ConfigHash struct {
@@ -127,6 +130,8 @@ type NodeInformation struct {
 	AvailableXrayVersions []string `json:"availableXrayVersions,omitempty"`
 	// Release tag of this binary (v1.0.16); the panel compares it with its recommended tag.
 	Release *string `json:"release,omitempty"`
+	// Splice choice Xray runs with; lets the panel confirm a switch.
+	SpliceEnabled bool `json:"spliceEnabled"`
 }
 
 type StopResponse struct {
@@ -157,6 +162,7 @@ func NewManager(opts Options) (*Manager, error) {
 		disableHashCheck: opts.DisableHashCheck,
 		lowMemory:        opts.LowMemory,
 		warpProbePort:    opts.WarpProbePort,
+		spliceEnabled:    inheritedSplice(),
 		coreLoader:       newCoreLoader(opts.XrayBin, opts.DataDir),
 		geodataLoader:    newGeodataLoader(opts.GeoDir),
 	}
@@ -199,13 +205,14 @@ func (m *Manager) torrentBlockerOptions() TorrentBlockerOptions {
 	return opts
 }
 
-func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
+// startOnce runs one start attempt; spliceChanged reports whether it replaced the splice choice.
+func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response StartResponse, spliceChanged bool) {
 	log.Printf("xray/start received (forceRestart=%v)", req.Internals.ForceRestart)
 
 	if err := os.MkdirAll(m.logDir, 0o755); err != nil {
 		message := err.Error()
 		log.Printf("xray/start failed: %s", message)
-		return m.startResponse(false, &message)
+		return m.startResponse(false, &message), spliceChanged
 	}
 
 	m.mu.Lock()
@@ -213,7 +220,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 		m.mu.Unlock()
 		message := "Request already in progress"
 		log.Printf("xray/start rejected: %s", message)
-		return m.startResponse(false, &message)
+		return m.startResponse(false, &message), spliceChanged
 	}
 	m.startProcessing = true
 	m.mu.Unlock()
@@ -225,7 +232,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 
 	if !m.lifecycleMu.TryLock() {
 		message := "Request already in progress"
-		return m.startResponse(false, &message)
+		return m.startResponse(false, &message), spliceChanged
 	}
 	defer m.lifecycleMu.Unlock()
 
@@ -234,14 +241,19 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 	if warpError, ok := fullConfig["__warpGuardError"].(string); ok && warpError != "" {
 		delete(fullConfig, "__warpGuardError")
 		log.Printf("xray/start rejected: %s", warpError)
-		return m.startResponse(false, &warpError)
+		return m.startResponse(false, &warpError), spliceChanged
 	}
 	fullConfigJSON := marshalConfigJSON(fullConfig)
 
 	m.mu.RLock()
 	online := m.xrayOnline
 	disableCheck := m.disableHashCheck
-	forceRestart := req.Internals.ForceRestart
+	splice := m.spliceEnabled
+	if req.Internals.SpliceEnabled != nil {
+		splice = *req.Internals.SpliceEnabled
+	}
+	// The core reads the splice choice only when its process starts.
+	forceRestart := req.Internals.ForceRestart || splice != m.spliceEnabled
 	m.mu.RUnlock()
 
 	if online && !disableCheck && !forceRestart {
@@ -257,7 +269,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 				m.mu.Unlock()
 				m.persistStartRequest(req)
 				log.Printf("xray/start skipped: core already online and config unchanged")
-				return m.startResponse(true, nil)
+				return m.startResponse(true, nil), spliceChanged
 			}
 		} else {
 			m.mu.Lock()
@@ -269,7 +281,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 	geodata := fullConfig["geodata"]
 	if err := m.coreLoader.prepare(ctx, geodata); err != nil {
 		message := err.Error()
-		return m.startResponse(false, &message)
+		return m.startResponse(false, &message), spliceChanged
 	}
 	m.geodataLoader.prepare(ctx, geodata)
 
@@ -281,8 +293,10 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 		m.mu.Unlock()
 		message := err.Error()
 		log.Printf("xray/start failed: stop previous rw-core: %s", message)
-		return m.startResponse(false, &message)
+		return m.startResponse(false, &message), spliceChanged
 	}
+	spliceChanged = splice != m.spliceEnabled
+	m.spliceEnabled = splice
 	m.mu.Unlock()
 
 	m.runPreStart()
@@ -294,7 +308,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 		m.mu.Unlock()
 		message := err.Error()
 		log.Printf("xray/start failed: spawn rw-core: %s", message)
-		return m.startResponse(false, &message)
+		return m.startResponse(false, &message), spliceChanged
 	}
 	m.process = process
 	m.xrayOnline = false
@@ -312,7 +326,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 		m.refreshVersion()
 		m.persistStartRequest(req)
 		log.Printf("xray/start succeeded: rw-core online on gRPC @%s", m.xtlsSocket)
-		return m.startResponse(true, nil)
+		return m.startResponse(true, nil), spliceChanged
 	}
 	_ = m.stopProcessLocked(false)
 	m.xrayOnline = false
@@ -326,7 +340,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
 		message += "; xray.err: " + tail
 	}
 	log.Printf("xray/start failed: %s", message)
-	return m.startResponse(false, &message)
+	return m.startResponse(false, &message), spliceChanged
 }
 
 func (m *Manager) grpcStartupTimeout() time.Duration {
@@ -600,6 +614,7 @@ func (m *Manager) startProcessLocked(managedPumps []*managedLogPump) (*processSt
 		"TZ=UTC",
 		"XRAY_LOCATION_ASSET="+m.geoDir,
 		unixconfig.InternalTokenEnvVar+"="+m.token,
+		spliceEnv(m.spliceEnabled),
 	)
 
 	if err := cmd.Start(); err != nil {
@@ -788,6 +803,7 @@ func extractSemver(raw string) string {
 func (m *Manager) startResponse(isStarted bool, message *string) StartResponse {
 	m.mu.RLock()
 	version := m.xrayVersion
+	splice := m.spliceEnabled
 	m.mu.RUnlock()
 
 	return StartResponse{
@@ -799,6 +815,7 @@ func (m *Manager) startResponse(isStarted bool, message *string) StartResponse {
 			Version:               stringPtr(nodeversion.ReportedNodeVersion()),
 			AvailableXrayVersions: m.coreLoader.availableCoreVersions(),
 			Release:               nodeversion.ReleaseTag(),
+			SpliceEnabled:         splice,
 		},
 		System: system.GetSnapshot(),
 	}

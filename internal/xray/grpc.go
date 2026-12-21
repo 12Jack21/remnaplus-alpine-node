@@ -3,7 +3,6 @@ package xray
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/12Jack21/remnaplus-alpine-node/internal/xtls"
@@ -140,7 +139,8 @@ func (m *Manager) GetUsersIPList(ctx context.Context) ([]xtls.UserIPEntry, error
 func (m *Manager) waitForGRPC(ctx context.Context, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if hint := m.rwCoreExitHint(); hint != "" && strings.Contains(hint, "exited") {
+		// Any hint means the process is gone; waiting longer only delays a rollback.
+		if m.rwCoreExitHint() != "" {
 			return false
 		}
 		if m.PingXrayGRPC(ctx) {
