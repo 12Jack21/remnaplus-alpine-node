@@ -82,7 +82,7 @@ func TestAccountingSnapshotReplaysPendingUntilAcknowledged(t *testing.T) {
 	}
 }
 
-func TestAccountingSnapshotQuarantinesAggregateOnlyPendingSampleBeforeFreshUserAccounting(t *testing.T) {
+func TestAccountingSnapshotQuarantineKeepsTrafficThatFollowedTheSample(t *testing.T) {
 	reader := &accountingReaderStub{generation: "xray-1", counters: map[string]int64{
 		"outbound>>>DIRECT>>>downlink": 10,
 	}}
@@ -102,25 +102,28 @@ func TestAccountingSnapshotQuarantinesAggregateOnlyPendingSampleBeforeFreshUserA
 
 	reader.counters["outbound>>>DIRECT>>>downlink"] = 70
 	reader.counters["user>>>42>>>traffic>>>downlink"] = 40
-	rebaseline, err := service.Snapshot(context.Background(), "", aggregateOnly.SampleID)
+	next, err := service.Snapshot(context.Background(), "", aggregateOnly.SampleID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rebaseline.SampleID == aggregateOnly.SampleID {
+	if next.SampleID == aggregateOnly.SampleID {
 		t.Fatal("quarantine did not replace the pending sample")
 	}
-	if len(rebaseline.Users) != 0 || !hasAccountingDiagnostic(rebaseline.Diagnostics, "ACCOUNTING_QUARANTINED") || !hasAccountingDiagnostic(rebaseline.Diagnostics, "ACCOUNTING_REBASELINE") {
-		t.Fatalf("quarantine rebaseline = %#v", rebaseline)
+	if !hasAccountingDiagnostic(next.Diagnostics, "ACCOUNTING_QUARANTINED") || hasAccountingDiagnostic(next.Diagnostics, "ACCOUNTING_REBASELINE") {
+		t.Fatalf("quarantine diagnostics = %#v", next.Diagnostics)
+	}
+	if len(next.Users) != 1 || next.Users[0].Username != "42" || next.Users[0].Downlink != "40" {
+		t.Fatalf("traffic after the quarantined sample = %#v, want user 42 downlink 40", next.Users)
 	}
 
 	reader.counters["outbound>>>DIRECT>>>downlink"] = 80
 	reader.counters["user>>>42>>>traffic>>>downlink"] = 50
-	freshUser, err := service.Snapshot(context.Background(), rebaseline.SampleID, "")
+	following, err := service.Snapshot(context.Background(), next.SampleID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(freshUser.Users) != 1 || freshUser.Users[0].Username != "42" || freshUser.Users[0].Downlink != "10" {
-		t.Fatalf("fresh user delta = %#v, want user 42 downlink 10", freshUser.Users)
+	if len(following.Users) != 1 || following.Users[0].Downlink != "10" {
+		t.Fatalf("following delta = %#v, want user 42 downlink 10", following.Users)
 	}
 }
 

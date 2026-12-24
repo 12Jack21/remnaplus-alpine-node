@@ -98,6 +98,7 @@ func (s *AccountingSnapshotService) Snapshot(ctx context.Context, acknowledge st
 	}
 	extra := []AccountingDiagnostic{}
 	quarantineSampleID := ""
+	quarantined := false
 	if len(quarantine) > 0 {
 		quarantineSampleID = quarantine[0]
 	}
@@ -115,15 +116,9 @@ func (s *AccountingSnapshotService) Snapshot(ctx context.Context, acknowledge st
 		}
 	} else if quarantineSampleID != "" {
 		if journal.Pending != nil && quarantineSampleID == journal.Pending.SampleID {
-			// Read before replacing the retained sample. A reader or disk failure must leave it retryable.
-			counters, generation, err := s.reader.ReadAccountingCounters(ctx)
-			if err != nil {
-				return AccountingResponse{}, err
-			}
-			to := map[string]string{}
-			for name, value := range counters {
-				to[name] = strconv.FormatInt(value, 10)
-			}
+			// Nothing is written until the next sample has been read below, so a reader or disk
+			// failure leaves the retained sample retryable. The next sample counts from the
+			// quarantined one, so traffic that moved since then is still reported.
 			old := journal.Pending
 			journal.Acknowledged = &accountingCheckpoint{Counters: old.To, Generation: old.Generation, SampleID: old.SampleID}
 			journal.Quarantined = &struct {
@@ -131,16 +126,8 @@ func (s *AccountingSnapshotService) Snapshot(ctx context.Context, acknowledge st
 				QuarantinedAt string `json:"quarantinedAt"`
 				SampleID      string `json:"sampleId"`
 			}{Generation: old.Generation, QuarantinedAt: time.Now().UTC().Format(time.RFC3339Nano), SampleID: old.SampleID}
-			journal.Pending = &accountingPending{
-				Diagnostics: []AccountingDiagnostic{
-					{Code: "ACCOUNTING_QUARANTINED", Message: "An unattributable accounting sample was quarantined without assigning its bytes to users."},
-					{Code: "ACCOUNTING_REBASELINE", Message: "A fresh cumulative baseline was captured after the quarantined accounting sample."},
-				},
-				From: to, Generation: generation, SampleID: accountingID(), SampledAt: time.Now().UTC().Format(time.RFC3339Nano), To: to,
-			}
-			if err := s.write(journal); err != nil {
-				return AccountingResponse{}, err
-			}
+			journal.Pending = nil
+			quarantined = true
 		} else if journal.Quarantined == nil || journal.Quarantined.SampleID != quarantineSampleID {
 			extra = append(extra, AccountingDiagnostic{Code: "ACCOUNTING_QUARANTINE_UNKNOWN", Message: "Quarantine does not match the pending accounting sample."})
 		}
@@ -173,6 +160,9 @@ func (s *AccountingSnapshotService) Snapshot(ctx context.Context, acknowledge st
 			from = to
 			diagnostics = []AccountingDiagnostic{{Code: "ACCOUNTING_REBASELINE", Message: "Xray generation or cumulative counters changed; baseline replaced."}}
 		}
+	}
+	if quarantined {
+		diagnostics = append([]AccountingDiagnostic{{Code: "ACCOUNTING_QUARANTINED", Message: "An unattributable accounting sample was quarantined without assigning its bytes to users."}}, diagnostics...)
 	}
 	pending := &accountingPending{Diagnostics: diagnostics, From: from, Generation: generation, SampleID: accountingID(), SampledAt: time.Now().UTC().Format(time.RFC3339Nano), To: to}
 	journal.Pending = pending
