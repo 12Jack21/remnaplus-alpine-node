@@ -3,7 +3,6 @@ package xray
 import (
 	"errors"
 	"fmt"
-
 	"log"
 	"os"
 	"path/filepath"
