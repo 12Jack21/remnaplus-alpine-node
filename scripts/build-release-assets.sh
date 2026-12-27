@@ -30,12 +30,12 @@ git_root="$(git -C "$repo_root" rev-parse --show-toplevel)"
 repo_prefix="$(git -C "$repo_root" rev-parse --show-prefix)"
 case "$repo_prefix" in
   "") treeish='HEAD^{tree}'; source_commit="$(git -C "$repo_root" rev-parse HEAD)"; diff_scope='.' ;;
-  "node-go/") treeish='HEAD:node-go'; source_commit="$(git -C "$git_root" subtree split --prefix=node-go HEAD)"; diff_scope='node-go' ;;
-  *) die "node-go must be a repository root or the node-go/ subtree" ;;
+  "remnanode-go/") treeish='HEAD:remnanode-go'; source_commit="$(git -C "$git_root" subtree split --prefix=remnanode-go HEAD)"; diff_scope='remnanode-go' ;;
+  *) die "remnanode-go must be a repository root or the remnanode-go/ subtree" ;;
 esac
 
 if [ -n "$(git -C "$git_root" status --porcelain -- "$diff_scope")" ]; then
-  die "node-go source is dirty; commit it before building candidate artifacts"
+  die "remnanode-go source is dirty; commit it before building candidate artifacts"
 fi
 
 version_value="$(sed -n 's/.*Version = "\([^"]*\)".*/\1/p' "$repo_root/internal/version/version.go" | head -n1)"

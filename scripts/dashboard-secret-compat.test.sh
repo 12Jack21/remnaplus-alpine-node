@@ -18,8 +18,8 @@ if [ ! -f "${BACKEND_DIR}/node_modules/tsx/dist/cli.mjs" ]; then
 fi
 
 node "${BACKEND_DIR}/node_modules/tsx/dist/cli.mjs" \
-  "${ROOT_DIR}/node-go/scripts/generate-dashboard-secret-fixture.ts" "$FIXTURE_PATH"
+  "${ROOT_DIR}/remnanode-go/scripts/generate-dashboard-secret-fixture.ts" "$FIXTURE_PATH"
 
-cd "${ROOT_DIR}/node-go"
+cd "${ROOT_DIR}/remnanode-go"
 RNL_DASHBOARD_SECRET_FIXTURE="$FIXTURE_PATH" \
   go test ./internal/secret -run '^TestDashboardGeneratedSecret$' -count=1
