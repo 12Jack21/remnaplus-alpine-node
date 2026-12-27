@@ -24,8 +24,14 @@ assert_absent() {
   fi
 }
 
-assert_contains "$installer" 'VERSION="1\.0\.18"'
-assert_contains "$installer_en" 'VERSION="1\.0\.18"'
+version="$(sed -n 's/^var Version = "\([^"]*\)"$/\1/p' "$repo_root/internal/version/version.go")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+for script in "$installer" "$installer_en" "$upgrade"; do
+  grep -Fxq "VERSION=\"$version\"" "$script" || {
+    echo "expected $script to declare version $version" >&2
+    exit 1
+  }
+done
 assert_contains "$installer" '/etc/alpine-release'
 assert_contains "$installer" 'RNL_RELEASE_BASE_URL'
 assert_contains "$installer" 'RNL_INSTALLER_BUNDLE_SHA256'
@@ -40,7 +46,6 @@ assert_contains "$installer" 'rc-update add remnawave-node default'
 assert_contains "${repo_root}/scripts/install-xray.sh" 'RNL_WORK_TMPDIR:-/var/tmp'
 assert_contains "${repo_root}/scripts/install-xray.sh" 'remnanode-xray\.XXXXXX'
 
-assert_contains "$upgrade" 'VERSION="1\.0\.18"'
 assert_contains "$upgrade" 'RNL_RELEASE_BASE_URL'
 assert_contains "$upgrade" 'RNL_BINARY_SHA256_'
 assert_contains "$upgrade" 'sha256sum -c -'
