@@ -585,25 +585,31 @@ func BuildConfigURL(socketPath string) string {
 
 func (m *Manager) startProcessLocked(managedPumps []*managedLogPump) (*processState, error) {
 	startedPumps := make([]*managedLogPump, 0, len(managedPumps))
+	// The monitor takes ownership only after the child has started.
+	closeStartedPumps := func() {
+		for _, p := range startedPumps {
+			p.close()
+		}
+	}
 	for _, pump := range managedPumps {
 		name := filepath.Base(pump.pipePath)
 		active := filepath.Join(m.logDir, strings.TrimPrefix(name, "."))
 		active = strings.TrimSuffix(active, ".pipe")
 		if err := pump.start(active); err != nil {
-			for _, started := range startedPumps {
-				started.close()
-			}
+			closeStartedPumps()
 			return nil, err
 		}
 		startedPumps = append(startedPumps, pump)
 	}
 	stdout, err := openSegmentedLogWriter(filepath.Join(m.logDir, "xray.out.log"), maxLogSize)
 	if err != nil {
+		closeStartedPumps()
 		return nil, fmt.Errorf("open xray stdout log: %w", err)
 	}
 	stderr, err := openSegmentedLogWriter(filepath.Join(m.logDir, "xray.err.log"), maxLogSize)
 	if err != nil {
 		_ = stdout.Close()
+		closeStartedPumps()
 		return nil, fmt.Errorf("open xray stderr log: %w", err)
 	}
 
@@ -620,9 +626,7 @@ func (m *Manager) startProcessLocked(managedPumps []*managedLogPump) (*processSt
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
-		for _, pump := range startedPumps {
-			pump.close()
-		}
+		closeStartedPumps()
 		return nil, fmt.Errorf("start rw-core: %w", err)
 	}
 

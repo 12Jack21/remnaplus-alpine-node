@@ -3,7 +3,7 @@ package xray
 import (
 	"errors"
 	"fmt"
-	"io"
+
 	"log"
 	"os"
 	"path/filepath"
@@ -23,7 +23,7 @@ var logReopenInterval = time.Second
 
 type managedLogPump struct {
 	pipePath string
-	stop     chan struct{}
+	reader   *os.File
 	done     chan struct{}
 }
 
@@ -46,7 +46,7 @@ func configureManagedLogPaths(config map[string]any, logDir string) []*managedLo
 		}
 		pipePath := filepath.Join(logDir, "."+item.name+".pipe")
 		logConfig[item.key] = pipePath
-		pumps = append(pumps, &managedLogPump{pipePath: pipePath, stop: make(chan struct{}), done: make(chan struct{})})
+		pumps = append(pumps, &managedLogPump{pipePath: pipePath, done: make(chan struct{})})
 	}
 	return pumps
 }
@@ -63,49 +63,52 @@ func (p *managedLogPump) start(activePath string) error {
 		_ = os.Remove(p.pipePath)
 		return err
 	}
-	fd, err := syscall.Open(p.pipePath, syscall.O_RDWR|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(p.pipePath, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		_ = writer.Close()
 		_ = os.Remove(p.pipePath)
 		return err
 	}
+	// Register the nonblocking FIFO with Go's poller. Verify that deadlines
+	// can interrupt an idle read before handing the pipe to Xray.
+	reader := os.NewFile(uintptr(fd), p.pipePath)
+	if err := reader.SetReadDeadline(time.Time{}); err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		_ = os.Remove(p.pipePath)
+		return fmt.Errorf("managed log fifo deadline: %w", err)
+	}
+	p.reader = reader
 	go func() {
 		defer close(p.done)
 		output := &resilientLogOutput{path: activePath, writer: writer}
 		defer output.close()
 		defer os.Remove(p.pipePath)
-		defer syscall.Close(fd)
+		defer reader.Close()
 		buffer := make([]byte, 64*1024)
-		stopping := false
 		for {
-			select {
-			case <-p.stop:
-				stopping = true
-			default:
-			}
-			n, readErr := syscall.Read(fd, buffer)
+			n, err := reader.Read(buffer)
 			if n > 0 {
 				output.write(buffer[:n])
 			}
-			if readErr != nil {
-				if errors.Is(readErr, syscall.EAGAIN) || errors.Is(readErr, syscall.EWOULDBLOCK) {
-					if stopping {
-						return
-					}
-					select {
-					case <-p.stop:
-						// Lines written since the last read are still in the pipe: read once more.
-						stopping = true
-						continue
-					case <-time.After(20 * time.Millisecond):
-						continue
-					}
-				}
-				if !errors.Is(readErr, io.EOF) {
-					return
-				}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				break
+			}
+			if err != nil {
 				return
 			}
+		}
+		// The deadline can win a race with the final write. The descriptor
+		// stays nonblocking and owned by this goroutine until reader.Close.
+		for {
+			n, err := syscall.Read(fd, buffer)
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if n <= 0 {
+				return
+			}
+			output.write(buffer[:n])
 		}
 	}()
 	return nil
@@ -161,6 +164,6 @@ func (p *managedLogPump) close() {
 		return
 	default:
 	}
-	close(p.stop)
+	_ = p.reader.SetReadDeadline(time.Now())
 	<-p.done
 }
