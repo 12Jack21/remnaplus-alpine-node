@@ -269,3 +269,25 @@ func TestCleanLogsPreservesActiveLargeUnparseableLine(t *testing.T) {
 }
 
 func int64Ptr(value int64) *int64 { return &value }
+
+func TestWindowTimestampMatchesFileOrder(t *testing.T) {
+	for _, text := range []string{
+		"", "invalid", "\n\n", "partial\r\n2026/12/27 13:20:00 end",
+		"2026/12/28 00:00:00 later\r\ninvalid\n2026-12-20T03:04:05.678Z earlier\n",
+		"\xffpartial\n2026-11-08T04:05:06+00:00 x\npartial",
+		strings.Repeat("bad\n", 250000),
+	} {
+		var first, last *time.Time
+		for _, line := range strings.Split(text, "\n") {
+			if ts := parseTimestamp(strings.TrimSuffix(line, "\r")); ts != nil {
+				if first == nil {
+					first = ts
+				}
+				last = ts
+			}
+		}
+		if !reflect.DeepEqual(windowTimestamp([]byte(text), false), first) || !reflect.DeepEqual(windowTimestamp([]byte(text), true), last) {
+			t.Fatalf("timestamp mismatch for %d bytes", len(text))
+		}
+	}
+}

@@ -2,6 +2,7 @@ package auditlog
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -276,8 +277,8 @@ func (s *Service) SourceMetadata(source Source) (SourceMetadata, error) {
 	if err != nil {
 		return SourceMetadata{}, err
 	}
-	metadata.EarliestTimestamp = firstTimestamp(string(head))
-	metadata.LatestTimestamp = lastTimestamp(string(tail))
+	metadata.EarliestTimestamp = windowTimestamp(head, false)
+	metadata.LatestTimestamp = windowTimestamp(tail, true)
 	return metadata, nil
 }
 
@@ -549,23 +550,31 @@ func parseTimestamp(line string) *time.Time {
 	return nil
 }
 
-func firstTimestamp(text string) *time.Time {
-	for _, line := range strings.Split(text, "\n") {
-		if parsed := parseTimestamp(strings.TrimSuffix(line, "\r")); parsed != nil {
+// Search in file order from the requested end. A window edge may be
+// a partial line, just as in the original paired ReadAt snapshots.
+func windowTimestamp(window []byte, reverse bool) *time.Time {
+	for len(window) > 0 {
+		line := window
+		if reverse {
+			i := bytes.LastIndexByte(window, '\n')
+			line = window[i+1:]
+			window = window[:max(i, 0)]
+		} else if i := bytes.IndexByte(window, '\n'); i >= 0 {
+			line, window = window[:i], window[i+1:]
+		} else {
+			window = nil
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		// All accepted layouts start with a four-digit year. Avoid building
+		// parse errors for diagnostics and broken window fragments.
+		if len(line) == 0 || line[0] < '0' || line[0] > '9' {
+			continue
+		}
+		if parsed := parseTimestamp(string(line[:min(len(line), len(time.RFC3339))])); parsed != nil {
 			return parsed
 		}
 	}
 	return nil
-}
-
-func lastTimestamp(text string) *time.Time {
-	var result *time.Time
-	for _, line := range strings.Split(text, "\n") {
-		if parsed := parseTimestamp(strings.TrimSuffix(line, "\r")); parsed != nil {
-			result = parsed
-		}
-	}
-	return result
 }
 
 func inodeString(info os.FileInfo) string {
