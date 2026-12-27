@@ -2,6 +2,9 @@ package tcpstats
 
 import (
 	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -133,4 +136,49 @@ func joinLines(lines []string) string {
 		result += line
 	}
 	return result
+}
+
+func TestPeerOrderWithLateListenerAndMappedAliases(t *testing.T) {
+	got := ParsePeerConnections([]string{
+		"1: 00:01bb 0200000A:01 01\n2: 00:01BB 0100000A:02 01\n3: 00:1bb 0300000A:03 01",
+		"4: 00:01BB 0000000000000000FFFF00000200000A:04 06\n5: 00:01BB 00:00 0a",
+	})
+	want := []PeerConnection{{SourceIP: "10.0.0.2", Established: 1, Total: 2}, {SourceIP: "10.0.0.1", Established: 1, Total: 1}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func FuzzSocketCounts(f *testing.F) {
+	for _, s := range []string{"", "sl local remote state", "1: 00:00ff\t00:12\u200301 more\r\n2: 00:ffff 00: 0a", "1: 0:10000 : 06\n2: 0:01:00 0: 01", "0 1:1 : 06"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		var want Stats
+		for _, line := range strings.Split(input, "\n") {
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) < 4 {
+				continue
+			}
+			local := strings.SplitN(fields[1], ":", 2)
+			if len(local) != 2 || len(strings.SplitN(fields[2], ":", 2)) != 2 {
+				continue
+			}
+			if _, err := strconv.ParseUint(local[1], 16, 16); err != nil {
+				continue
+			}
+			want.Total++
+			switch strings.ToUpper(fields[3]) {
+			case "01":
+				want.Established++
+			case "06":
+				want.TimeWait++
+			case "0A":
+				want.Listening++
+			}
+		}
+		if got := ParseProcNetTCPStats(input); got != want || ParseProcNetUDPCount(input) != want.Total {
+			t.Fatalf("got %+v want %+v", got, want)
+		}
+	})
 }

@@ -3,6 +3,7 @@ package tcpstats
 import (
 	"encoding/hex"
 	"fmt"
+	"iter"
 	"net"
 	"os"
 	"sort"
@@ -72,7 +73,7 @@ func DecodeHexIPAddress(value string) (string, bool) {
 
 func ParseProcNetTCPStats(content string) Stats {
 	var result Stats
-	for _, row := range parseProcRows(content) {
+	for row := range procRows(content) {
 		result.Total++
 		switch row.state {
 		case tcpStateEstablished:
@@ -87,42 +88,39 @@ func ParseProcNetTCPStats(content string) Stats {
 }
 
 func ParsePeerConnections(contents []string) []PeerConnection {
-	rows := make([]procRow, 0)
-	for _, content := range contents {
-		rows = append(rows, parseProcRows(content)...)
-	}
+	// A listener can occur after the connection or in the other address
+	// family. Scan the same snapshots twice without retaining socket rows.
 	listeners := make(map[string]struct{})
-	for _, row := range rows {
-		if row.state == tcpStateListen && row.localPort != "" {
-			listeners[strings.ToUpper(row.localPort)] = struct{}{}
+	for _, content := range contents {
+		for row := range procRows(content) {
+			if row.state == tcpStateListen {
+				listeners[row.localPort] = struct{}{}
+			}
 		}
 	}
 
-	counts := make(map[string]PeerConnection)
-	order := make([]string, 0)
-	for _, row := range rows {
-		if _, ok := listeners[strings.ToUpper(row.localPort)]; !ok {
-			continue
+	index := make(map[string]int)
+	result := make([]PeerConnection, 0)
+	for _, content := range contents {
+		for row := range procRows(content) {
+			if _, ok := listeners[row.localPort]; !ok {
+				continue
+			}
+			ip, ok := DecodeHexIPAddress(row.remoteIP)
+			if !ok || isLoopbackOrUnspecified(ip) {
+				continue
+			}
+			i, exists := index[ip]
+			if !exists {
+				i = len(result)
+				index[ip] = i
+				result = append(result, PeerConnection{SourceIP: ip})
+			}
+			result[i].Total++
+			if row.state == tcpStateEstablished {
+				result[i].Established++
+			}
 		}
-		sourceIP, ok := DecodeHexIPAddress(row.remoteIP)
-		if !ok || isLoopbackOrUnspecified(sourceIP) {
-			continue
-		}
-		current, exists := counts[sourceIP]
-		if !exists {
-			current.SourceIP = sourceIP
-			order = append(order, sourceIP)
-		}
-		current.Total++
-		if row.state == tcpStateEstablished {
-			current.Established++
-		}
-		counts[sourceIP] = current
-	}
-
-	result := make([]PeerConnection, 0, len(counts))
-	for _, sourceIP := range order {
-		result = append(result, counts[sourceIP])
 	}
 	sort.SliceStable(result, func(left, right int) bool {
 		return result[left].Established > result[right].Established
@@ -161,7 +159,11 @@ func GetStats() Stats {
 // ParseProcNetUDPCount counts bound UDP sockets. /proc/net/udp uses the same
 // row layout as /proc/net/tcp, so the shared row parser rejects short lines.
 func ParseProcNetUDPCount(content string) int {
-	return len(parseProcRows(content))
+	count := 0
+	for range procRows(content) {
+		count++
+	}
+	return count
 }
 
 func ReadUDPConnectionCount(paths []string) int {
@@ -176,28 +178,51 @@ func GetUDPConnectionCount() int {
 	return ReadUDPConnectionCount(procNetUDPFiles)
 }
 
-func parseProcRows(content string) []procRow {
-	rows := make([]procRow, 0)
-	for _, line := range strings.Split(content, "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) < 4 {
-			continue
+// The kernel uses ASCII space and tab delimiters. Preserve Fields'
+// broader whitespace semantics for nonstandard snapshots.
+func leadingFields(line string) (fields [4]string, ok bool) {
+	pos := 0
+	for i := range fields {
+		for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
 		}
-		local := strings.SplitN(fields[1], ":", 2)
-		remote := strings.SplitN(fields[2], ":", 2)
-		if len(local) != 2 || len(remote) != 2 {
-			continue
+		start := pos
+		for pos < len(line) && line[pos] > ' ' && line[pos] < 128 {
+			pos++
 		}
-		if _, err := strconv.ParseUint(local[1], 16, 16); err != nil {
-			continue
+		if pos < len(line) && line[pos] != ' ' && line[pos] != '\t' {
+			n := copy(fields[:], strings.Fields(line))
+			return fields, n == len(fields)
 		}
-		rows = append(rows, procRow{
-			localPort: strings.ToUpper(local[1]),
-			remoteIP:  strings.ToUpper(remote[0]),
-			state:     strings.ToUpper(fields[3]),
-		})
+		if pos == start {
+			return fields, false
+		}
+		fields[i] = line[start:pos]
 	}
-	return rows
+	return fields, true
+}
+
+// procRows validates the same leading columns for counts and peers.
+func procRows(content string) iter.Seq[procRow] {
+	return func(yield func(procRow) bool) {
+		for line := range strings.SplitSeq(content, "\n") {
+			fields, ok := leadingFields(line)
+			if !ok {
+				continue
+			}
+			_, port, localOK := strings.Cut(fields[1], ":")
+			ip, _, remoteOK := strings.Cut(fields[2], ":")
+			if !localOK || !remoteOK {
+				continue
+			}
+			if _, err := strconv.ParseUint(port, 16, 16); err != nil {
+				continue
+			}
+			if !yield(procRow{localPort: strings.ToUpper(port), remoteIP: ip, state: strings.ToUpper(fields[3])}) {
+				return
+			}
+		}
+	}
 }
 
 func readProcFiles(paths []string) []string {
