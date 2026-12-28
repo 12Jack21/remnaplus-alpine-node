@@ -327,6 +327,28 @@ func TestVisitorsSeeAWebsite(t *testing.T) {
 	}
 }
 
+func TestSilentConnectionIsClosed(t *testing.T) {
+	t.Parallel()
+	state := testState(t, "@nothing", userN(7))
+	startServer(t, state)
+	plain, err := net.Dial("tcp", state.Inbounds[0].address())
+	must(t, err)
+	encrypted, err := dialTLS(state)
+	must(t, err)
+	start := time.Now()
+	for _, conn := range []net.Conn{plain, encrypted} {
+		conn.SetReadDeadline(start.Add(loginTimeout + 5*time.Second))
+		_, err := io.Copy(io.Discard, conn)
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			t.Error("still open")
+		}
+		if took := time.Since(start); took < loginTimeout-time.Second {
+			t.Errorf("closed after only %v", took)
+		}
+		conn.Close()
+	}
+}
+
 func TestUserChangesTouchOnlyThatUser(t *testing.T) {
 	state := testState(t, fakeXray(t, echo), userN(1), userN(2), userN(3))
 	s := startServer(t, state)
