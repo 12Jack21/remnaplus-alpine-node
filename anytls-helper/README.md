@@ -1,0 +1,45 @@
+# anytls-helper
+
+A small AnyTLS server that runs beside a node's Xray. It checks the login and hands every stream to Xray over a local socket, as VLESS with the app's real address. Routing, blocking, quotas and logs stay in Xray.
+
+```text
+app ── AnyTLS over TLS ──> anytls-helper ── VLESS + PROXY v2, "@…" socket ──> Xray ──> internet
+```
+
+Both node types build it from here. It is its own Go module, so its `sagernet/sing` version cannot change the native node's.
+
+## Rules
+
+- A user's AnyTLS password is their VLESS UUID, in lower case. If two users share one, both are refused and counted.
+- The helper sends nothing to a socket that does not belong to Xray's user.
+- One broken inbound never stops the others. A bad new certificate leaves the old one in place.
+- A user or certificate change closes only the connections of removed or changed users.
+- Apps are offered `http/1.1` only. A server that agrees to HTTP/2 must speak first, and AnyTLS apps do not expect that.
+- UDP packets above 8,192 bytes are dropped, because Xray would end the whole connection.
+- Logs and status contain no UUIDs, keys or visited addresses.
+
+## Files
+
+| File | Content |
+|---|---|
+| `state.go` | The state the node agent sends: inbounds, certificates, users |
+| `server.go` | Ports, login, sessions, live changes, status |
+| `relay.go` | AnyTLS streams and UDP to VLESS and back |
+| `proxyproto.go`, `peer_*.go` | Real address, check of the socket's owner |
+| `decoy.go` | The website a visitor without a login sees |
+| `main.go` | Flags and the control socket (`GET /status`, `PUT /state`) |
+
+## Test
+
+The tests need Linux. Run them on capped `bero`:
+
+```bash
+go vet ./... && go test ./...
+go test -race -skip TestLargeDownload ./...
+```
+
+The race run leaves out one test, because it finds a known race inside `sing-anytls` (`Stream.dieErr`), which sing-box has too.
+
+## License
+
+AGPL-3.0-only, like the rest of `remnanode-go/`. It uses [`sing-anytls`](https://github.com/anytls/sing-anytls) and [`sing`](https://github.com/SagerNet/sing), both GPL-3.0-or-later.
