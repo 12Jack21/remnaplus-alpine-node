@@ -269,7 +269,9 @@ func copyDown(stream io.Writer, upstream *net.UnixConn) {
 	if err != nil {
 		return
 	}
+	var pace pacer
 	for {
+		pace.wait()
 		var buffer *relayBuffer
 		var n int
 		var readErr error
@@ -291,6 +293,7 @@ func copyDown(stream io.Writer, upstream *net.UnixConn) {
 		if buffer == nil {
 			return
 		}
+		pace.read(max(n, 0), len(buffer))
 		if err == nil && readErr == nil && n > 0 {
 			_, err = stream.Write(buffer[:n])
 		} else {

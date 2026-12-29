@@ -25,6 +25,7 @@ Both node types build it from here. It is its own Go module, so its `sagernet/si
 | `state.go` | The state the node agent sends: inbounds, certificates, users |
 | `server.go` | Ports, login, sessions, live changes, status |
 | `relay.go` | AnyTLS streams and UDP to VLESS and back |
+| `pacer.go` | Collects small pieces during bulk transfers, which saves CPU |
 | `proxyproto.go`, `peer_*.go` | Real address, check of the socket's owner |
 | `decoy.go` | The website a visitor without a login sees |
 | `main.go` | Flags and the control socket (`GET /status`, `PUT /state`) |

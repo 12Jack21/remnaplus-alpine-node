@@ -249,6 +249,7 @@ func (in *inbound) serve(raw net.Conn) {
 	}
 	defer in.unregister(l)
 	output.collect()
+	output.session = true
 	in.run(&sessionConn{bufferedConn: buffered, output: output}, user, source, destination)
 }
 
@@ -265,13 +266,26 @@ func (in *inbound) run(conn net.Conn, user account, source, destination netip.Ad
 	s.Close()
 }
 
-// recordWriter sends all TLS records of one write together. crypto/tls makes one system call per
+// recordWriter is the connection below TLS. It sends all TLS records of one write together. crypto/tls makes one system call per
 // record, which is a large part of the cost of a fast download.
 type recordWriter struct {
 	net.Conn
 	mu         sync.Mutex
 	collecting bool
 	pending    []byte
+
+	session bool // Only the session's own goroutine reads, so these two need no lock.
+	pace    pacer
+}
+
+func (w *recordWriter) Read(b []byte) (int, error) {
+	if !w.session {
+		return w.Conn.Read(b)
+	}
+	w.pace.wait()
+	n, err := w.Conn.Read(b)
+	w.pace.read(n, len(b))
+	return n, err
 }
 
 func (w *recordWriter) collect() {
