@@ -25,7 +25,7 @@ Both node types build it from here. It is its own Go module, so its `sagernet/si
 | `state.go` | The state the node agent sends: inbounds, certificates, users |
 | `server.go` | Ports, login, sessions, live changes, status |
 | `relay.go` | AnyTLS streams and UDP to VLESS and back |
-| `pacer.go` | Collects small pieces during bulk transfers, which saves CPU |
+| `pacer.go` | Collects small pieces during bulk transfers, which saves CPU. The wait follows the speed, at most 4 ms |
 | `proxyproto.go`, `peer_*.go` | Real address, check of the socket's owner |
 | `decoy.go` | The website a visitor without a login sees |
 | `main.go` | Flags and the control socket (`GET /status`, `PUT /state`) |
@@ -38,6 +38,8 @@ The tests need Linux. Run them on capped `bero`:
 go vet ./... && go test ./...
 go test -race -skip TestLargeDownload ./...
 ```
+
+After a change to `pacer.go`, `relay.go` or `recordWriter`, also compare the cost with [`check_anytls_performance.sh`](../../deploy/tests/anytls-performance/README.md).
 
 The race run leaves out one test, because it finds a known race inside `sing-anytls` (`Stream.dieErr`), which sing-box has too.
 

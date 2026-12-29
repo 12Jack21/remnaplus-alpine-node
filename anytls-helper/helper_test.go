@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -204,6 +205,89 @@ func TestLargeDownloadIsCompleteWhenServerClosesFirst(t *testing.T) {
 	if sum := sha256.Sum256(data[:size]); !bytes.Equal(sum[:], data[size:]) {
 		t.Fatal("data changed on the way")
 	}
+}
+
+// pieces writes the content the way it arrives from a network: small and spread out.
+func pieces(w io.Writer, content []byte) error {
+	for len(content) > 0 {
+		n := min(2900, len(content))
+		if _, err := w.Write(content[:n]); err != nil {
+			return err
+		}
+		content = content[n:]
+		time.Sleep(200 * time.Microsecond)
+	}
+	return nil
+}
+
+func TestSlowBulkTransfersAreComplete(t *testing.T) {
+	content := make([]byte, 1<<20+7)
+	rand.Read(content)
+	uploaded := make(chan []byte, 1)
+	state := testState(t, fakeXray(t, func(q request, r *bufio.Reader, c net.Conn) {
+		if strings.HasSuffix(q.target, "up.example") {
+			b, _ := io.ReadAll(io.LimitReader(r, int64(len(content))))
+			uploaded <- b
+			c.Write([]byte("ok"))
+			return
+		}
+		pieces(c, content) // Xray closes right after the last piece.
+	}), userN(7))
+	startServer(t, state)
+	client := testClient(t, state, userN(7).UUID)
+	down, err := client.CreateProxy(context.Background(), M.ParseSocksaddr("down.example:80"))
+	must(t, err)
+	io.WriteString(down, "x")
+	down.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, _ := io.ReadAll(down); !bytes.Equal(got, content) {
+		t.Errorf("download: got %d of %d bytes", len(got), len(content))
+	}
+	up, err := client.CreateProxy(context.Background(), M.ParseSocksaddr("up.example:80"))
+	must(t, err)
+	must(t, pieces(up, content))
+	up.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var answer [2]byte
+	if _, err := io.ReadFull(up, answer[:]); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-uploaded; !bytes.Equal(got, content) {
+		t.Errorf("upload: got %d of %d bytes", len(got), len(content))
+	}
+}
+
+func TestBulkTransfersEndWithTheirUserAndTheirApp(t *testing.T) {
+	endless := make([]byte, 16<<20)
+	ended := make(chan struct{}, 2)
+	state := testState(t, fakeXray(t, func(_ request, _ *bufio.Reader, c net.Conn) {
+		if pieces(c, endless) != nil {
+			ended <- struct{}{}
+		}
+	}), userN(1), userN(2))
+	s := startServer(t, state)
+	before := runtime.NumGoroutine()
+	var streams [3]net.Conn
+	for n := 1; n <= 2; n++ {
+		stream, err := testClient(t, state, userN(n).UUID).CreateProxy(context.Background(), M.ParseSocksaddr("1.2.3.4:80"))
+		must(t, err)
+		io.WriteString(stream, "x")
+		_, err = io.ReadFull(stream, make([]byte, 200<<10)) // It is a paced bulk transfer now.
+		must(t, err)
+		go io.Copy(io.Discard, stream)
+		streams[n] = stream
+	}
+	state.Inbounds[0].Users = []UserState{userN(1)}
+	must(t, s.Apply(state))
+	streams[1].Close()
+	for range 2 {
+		select {
+		case <-ended:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Xray still sends")
+		}
+	}
+	waitFor(t, func() bool { return s.Status().Inbounds[0].Streams == 0 })
+	// What is left belongs to the two test clients and the open session of user 1.
+	waitFor(t, func() bool { return runtime.NumGoroutine() <= before+8 })
 }
 
 func uotPacket(b []byte, address []byte, payload []byte) []byte {
