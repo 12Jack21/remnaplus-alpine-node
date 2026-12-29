@@ -105,6 +105,11 @@ func fakeXray(t *testing.T, serve func(request, *bufio.Reader, net.Conn)) string
 	return name
 }
 
+func TestMain(m *testing.M) {
+	loginTimeout = 3 * time.Second
+	os.Exit(m.Run())
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -302,7 +307,13 @@ func TestVisitorsSeeAWebsite(t *testing.T) {
 		{"GET / HTTP/1.1\r\nHost: a\r\n\r\n", "<h1>Hello</h1>", 200},
 		{"GET /x HTTP/1.1\r\nHost: a\r\n\r\n", "404 Not Found", 404},
 		{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n", "405 Not Allowed", 405},
+		{"GET http://a/index.html HTTP/1.1\r\nHost: a\r\n\r\n", "<h1>Hello</h1>", 200},
+		{"GET /a/../..%2f HTTP/1.1\r\nHost: a\r\n\r\n", "400 Bad Request", 400},
+		{"GET / HTTP/1.1\r\nHost: a\r\nRange: bytes=1-2\r\n\r\n", "h1", 206},
+		{"GET / HTTP/1.1\r\nHost: a\r\nRange: bytes=99-\r\n\r\n", "416 Requested", 416},
+		{"GET /" + strings.Repeat("a", 9000) + " HTTP/1.1\r\nHost: a\r\n\r\n", "414 Request-URI", 414},
 		{"nonsense\r\n\r\n", "", 400},
+		{"\x01\xff\x02", "", 400},                              // Shorter than a password.
 		{strings.Repeat("\x01\xff", 20) + "\r\n\r\n", "", 400}, // A wrong password.
 	} {
 		conn, err := dialTLS(state)
@@ -324,6 +335,18 @@ func TestVisitorsSeeAWebsite(t *testing.T) {
 	defer plain.Close()
 	if response, _ := ask(t, plain, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); response.StatusCode != 400 {
 		t.Errorf("plain HTTP got %d", response.StatusCode)
+	}
+}
+
+// About one password in 450,000 has a hash that starts like a line of text.
+func TestAPasswordHashThatLooksLikeText(t *testing.T) {
+	hash := passwordHash([]byte("readable\n" + strings.Repeat("x", 23)))
+	client, server := net.Pipe()
+	defer client.Close()
+	go client.Write(hash[:])
+	got, http, err := readLogin(server, bufio.NewReader(server))
+	if err != nil || got != hash || !http {
+		t.Errorf("got %q %v %v", got, http, err)
 	}
 }
 

@@ -24,9 +24,15 @@ import (
 )
 
 const (
-	loginTimeout = 10 * time.Second
-	maxPending   = 1024
+	// The limit for silent connections while many of them wait.
+	busyTimeout = 10 * time.Second
+	// The whole password hash arrives in one TLS record, so the rest of a shorter start is late.
+	loginRest  = 300 * time.Millisecond
+	maxPending = 1024
 )
+
+// A client sends its password at once. A visitor may stay silent as long as nginx allows.
+var loginTimeout = visitorTimeout
 
 // Server runs all AnyTLS inbounds of a node.
 type Server struct {
@@ -196,7 +202,11 @@ func (in *inbound) serve(raw net.Conn) {
 	settled := func() { once.Do(func() { <-in.pending }) }
 	defer settled()
 
-	raw.SetDeadline(time.Now().Add(loginTimeout))
+	patience := loginTimeout
+	if len(in.pending) > maxPending/2 {
+		patience = busyTimeout
+	}
+	raw.SetDeadline(time.Now().Add(patience))
 	source, destination := addrPort(raw.RemoteAddr()), addrPort(raw.LocalAddr())
 	conn := raw
 	if in.proxied {
@@ -208,31 +218,39 @@ func (in *inbound) serve(raw net.Conn) {
 		}
 		source, conn = reported, &bufferedConn{Conn: raw, r: r}
 	}
-	output := &recordWriter{Conn: conn}
+	// Like nginx, answer a visitor who speaks no TLS in plain HTTP.
+	first := make([]byte, 4<<10)
+	n, _ := conn.Read(first)
+	if first = first[:n]; n == 0 {
+		raw.Close()
+		return
+	}
+	if first[0] != 0x16 && first[0] < 0x80 {
+		answerPlain(conn, first)
+		raw.Close()
+		return
+	}
+	output := &recordWriter{Conn: &startedConn{Conn: conn, start: first}}
 	tlsConn := tls.Server(output, in.cert.Load().config)
 	if err := tlsConn.HandshakeContext(context.Background()); err != nil {
-		var plain tls.RecordHeaderError
-		if errors.As(err, &plain) && plain.Conn != nil && startsWithMethod(string(plain.RecordHeader[:]), true) {
-			io.WriteString(plain.Conn, plainHTTPAnswer())
-		}
 		raw.Close()
 		return
 	}
 	r := bufio.NewReaderSize(tlsConn, 1<<10)
 	buffered := &bufferedConn{Conn: tlsConn, r: r}
-	hash, http, err := readLogin(r)
+	tlsConn.SetDeadline(time.Now().Add(patience))
+	hash, http, err := readLogin(tlsConn, r)
 	if err != nil {
 		raw.Close()
 		return
 	}
 	user, known := in.users.Load().accounts[hash]
-	if http || !known {
+	if !known {
 		if !http {
 			in.failures.Add(1)
 		}
-		tlsConn.SetDeadline(time.Time{})
 		settled()
-		in.decoy.serve(buffered)
+		in.decoy.serve(tlsConn, r)
 		return
 	}
 	if err := discardLogin(r); err != nil {
@@ -355,21 +373,29 @@ func (c *sessionConn) Write(b []byte) (int, error) {
 }
 
 // readLogin looks at the first bytes without consuming them, so the decoy can still read them.
-func readLogin(r *bufio.Reader) (hash passwordHash, http bool, err error) {
+func readLogin(conn net.Conn, r *bufio.Reader) (hash passwordHash, http bool, err error) {
 	for n := 1; ; n = r.Buffered() + 1 {
 		if n > len(hash) {
 			n = len(hash)
 		}
 		if _, err := r.Peek(n); err != nil {
+			var late net.Error
+			if r.Buffered() > 0 && errors.As(err, &late) && late.Timeout() {
+				return hash, true, nil // Too short for a password: the website answers it.
+			}
 			return hash, false, err
 		}
-		prefix, _ := r.Peek(min(r.Buffered(), len(hash)))
-		if looksLikeHTTP(prefix) {
-			return hash, true, nil
+		if n == 1 {
+			conn.SetReadDeadline(time.Now().Add(loginRest))
 		}
+		prefix, _ := r.Peek(min(r.Buffered(), len(hash)))
+		http := looksLikeHTTP(prefix)
 		if len(prefix) == len(hash) {
-			copy(hash[:], prefix)
-			return hash, false, nil
+			copy(hash[:], prefix) // Decides first: a hash can look like text by chance.
+			return hash, http, nil
+		}
+		if http {
+			return hash, true, nil
 		}
 	}
 }
