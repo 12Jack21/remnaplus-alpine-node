@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"runtime"
+	"time"
+)
 
 const (
 	bulkBytes = 64 << 10
@@ -13,6 +16,9 @@ const (
 	bigPiece   = 16 << 10
 )
 
+// oneCPU means that Xray and the helper take turns, so Xray cannot fill the socket during a wait.
+var oneCPU = runtime.NumCPU() == 1
+
 // pacer lets data collect during a bulk transfer. Over a real network a transfer arrives in many
 // small pieces, and handling each piece on its own costs several times the CPU. Short exchanges
 // are never delayed: a transfer counts as bulk after 64 KiB without a gap.
@@ -20,6 +26,9 @@ const (
 // The wait follows the speed of the transfer. A fixed one would limit it: the local socket to Xray
 // holds about 180 KiB, so Xray would fill it early and then stand still until the wait is over.
 // Big pieces that come less often than the longest wait need none: it would end before the next one.
+//
+// On one CPU a fast transfer catches up in big pieces after any wait. There the longest wait hardly
+// limits it, and it also lets Xray work in bigger pieces.
 type pacer struct {
 	busy  int       // Bytes since the last gap.
 	last  time.Time // The last read.
@@ -36,9 +45,9 @@ func (p *pacer) wait() {
 }
 
 // read notes that n bytes arrived in a buffer of the given size.
-func (p *pacer) read(n, size int) { p.readAt(n, size, time.Now()) }
+func (p *pacer) read(n, size int) { p.readAt(n, size, time.Now(), oneCPU) }
 
-func (p *pacer) readAt(n, size int, now time.Time) {
+func (p *pacer) readAt(n, size int, now time.Time, oneCPU bool) {
 	if now.Sub(p.last) > bulkGap {
 		p.busy, p.fresh, p.empty = 0, 0, now
 	}
@@ -49,12 +58,20 @@ func (p *pacer) readAt(n, size int, now time.Time) {
 	if n == size {
 		return // More is already there.
 	}
-	took := now.Sub(p.empty)
-	rareAndBig := n >= bigPiece && took > maxPause*5/4 // A timer can be late.
-	if p.busy > bulkBytes && p.fresh > 0 && !rareAndBig {
-		if p.pause = min(maxPause, time.Duration(float64(took)/float64(p.fresh)*batchBytes)); p.pause < minPause {
-			p.pause = 0
+	took, fresh := now.Sub(p.empty), p.fresh
+	p.fresh, p.empty = 0, now
+	if p.busy <= bulkBytes || fresh == 0 {
+		return
+	}
+	pause := min(maxPause, time.Duration(float64(took)/float64(fresh)*batchBytes))
+	if oneCPU && pause < maxPause/2 {
+		pause = maxPause
+		if n >= bigPiece {
+			pause = 0
 		}
 	}
-	p.fresh, p.empty = 0, now
+	rare := took > maxPause*5/4 // A timer can be late.
+	if pause >= minPause && !(rare && n >= bigPiece) {
+		p.pause = pause
+	}
 }

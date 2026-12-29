@@ -10,14 +10,15 @@ const testBuffer = len(relayBuffer{})
 // trace feeds reads into a pacer. Each one comes after the given time.
 type trace struct {
 	pacer
-	now time.Time
+	now    time.Time
+	oneCPU bool
 }
 
 func newTrace() *trace { return &trace{now: time.Unix(1000, 0)} }
 
 func (t *trace) read(after time.Duration, n int) time.Duration {
 	t.now = t.now.Add(after)
-	t.readAt(n, testBuffer, t.now)
+	t.readAt(n, testBuffer, t.now, t.oneCPU)
 	return t.pause
 }
 
@@ -111,7 +112,32 @@ func TestPacerDoesNotWaitBetweenRareBigPieces(t *testing.T) {
 	}
 }
 
-// socket is a model of the way from Xray: a sender with a fixed speed that stops while the socket is full.
+func TestPacerOnOneCPU(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		n    int
+		each time.Duration
+		want time.Duration
+	}{
+		{"fast in small pieces", 3000, 50 * time.Microsecond, maxPause},
+		{"fast in big pieces", bigPiece, 200 * time.Microsecond, 0},
+		{"medium, collected by the wait", 32 << 10, 3500 * time.Microsecond, 3500 * time.Microsecond},
+		{"slow in small pieces", 3000, time.Millisecond, maxPause},
+		{"slow in big pieces", bigPiece, 6 * time.Millisecond, 0},
+	} {
+		p := newTrace()
+		p.oneCPU = true
+		var pause time.Duration
+		for range 40 {
+			pause = p.read(c.each, c.n)
+		}
+		if pause != c.want {
+			t.Errorf("%s: waits %v, want %v", c.name, pause, c.want)
+		}
+	}
+}
+
+// socket is a model of the way from Xray on several CPUs: a sender with a fixed speed that stops while the socket is full.
 func socket(bytesPerSecond float64, holds int, run time.Duration) (moved, reads int) {
 	p := newTrace()
 	start := p.now
@@ -136,7 +162,7 @@ func socket(bytesPerSecond float64, holds int, run time.Duration) (moved, reads 
 		n := min(waiting, testBuffer)
 		waiting -= n
 		moved, reads = moved+n, reads+1
-		p.readAt(n, testBuffer, p.now)
+		p.readAt(n, testBuffer, p.now, false)
 		pass(10 * time.Microsecond) // Passing it on takes time.
 	}
 	return moved, reads
