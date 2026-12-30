@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/12Jack21/remnaplus-alpine-node/internal/xtls"
 )
@@ -95,16 +96,33 @@ func (m *Manager) HandlerRemoveUser(ctx context.Context, tag, username string) x
 	return api.RemoveUser(ctx, tag, username)
 }
 
+// Only trust the empty-user sentinel on a core and protocol exercised
+// against a full listing. Unknown combinations still use exact local filtering.
+func verifiedSelectorTags(version string, config map[string]any) []string {
+	if version != "26.10.31" {
+		return nil
+	}
+	var tags []string
+	for _, raw := range arrayFrom(config["inbounds"]) {
+		in, _ := raw.(map[string]any)
+		if tag, _ := in["tag"].(string); tag != "" && in["protocol"] == "vless" {
+			tags = append(tags, tag)
+		}
+	}
+	return tags
+}
+
 func (m *Manager) HandlerGetInboundUsers(ctx context.Context, tag, username string) ([]xtls.InboundUser, xtls.HandlerResult) {
 	m.mu.RLock()
 	process := m.process
+	selective := username != "" && process != nil && slices.Contains(process.selectiveTags, tag)
 	m.mu.RUnlock()
 	api, closeFn, err := m.handlerAPI(ctx)
 	if err != nil {
 		return nil, xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
-	users, result := api.GetInboundUsers(ctx, tag, username)
+	users, result := api.GetInboundUsers(ctx, tag, username, selective)
 	if result.OK && username != "" {
 		// A replacement core can listen on the same socket. Its answer cannot
 		// confirm a mutation on the previous process.

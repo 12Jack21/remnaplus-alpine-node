@@ -112,14 +112,17 @@ func (h *HandlerAPI) RemoveUser(ctx context.Context, tag, username string) Handl
 	return HandlerResult{OK: false, Message: grpcErrorMessage(err)}
 }
 
-func (h *HandlerAPI) GetInboundUsers(ctx context.Context, tag, username string) ([]InboundUser, HandlerResult) {
-	req := &proxcommand.GetInboundUserRequest{Tag: tag, Email: username}
+func (h *HandlerAPI) GetInboundUsers(ctx context.Context, tag, username string, selective bool) ([]InboundUser, HandlerResult) {
+	req := &proxcommand.GetInboundUserRequest{Tag: tag}
+	if selective {
+		req.Email = username
+	}
 	resp, err := h.client.GetInboundUsers(ctx, req)
 	if err != nil {
 		return nil, HandlerResult{Message: grpcErrorMessage(err)}
 	}
 
-	if username != "" {
+	if req.Email != "" {
 		// Xray encodes a missing result as a single empty protobuf User.
 		// Older cores may ignore Email and return their entire list.
 		if rows := resp.GetUsers(); len(rows) == 1 && emptyInboundUser(rows[0]) {

@@ -90,11 +90,12 @@ type Manager struct {
 }
 
 type processState struct {
-	cmd     *exec.Cmd
-	done    chan struct{}
-	stdout  io.WriteCloser
-	stderr  io.WriteCloser
-	managed []*managedLogPump
+	cmd           *exec.Cmd
+	done          chan struct{}
+	stdout        io.WriteCloser
+	stderr        io.WriteCloser
+	managed       []*managedLogPump
+	selectiveTags []string // protected by Manager.mu, fixed for this process
 
 	mu      sync.Mutex
 	exited  bool
@@ -361,7 +362,11 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest, origin startO
 		m.runningConfigCapturedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		m.mu.Unlock()
 		// Refresh once per successful core (re)start; rw-core may have been upgraded.
-		m.refreshVersion()
+		version := m.refreshVersion()
+		tags := verifiedSelectorTags(version, fullConfig)
+		m.mu.Lock()
+		process.selectiveTags = tags
+		m.mu.Unlock()
 		m.persistStartRequest(req)
 		log.Printf("xray/start succeeded: rw-core online on gRPC @%s", m.xtlsSocket)
 		return m.startResponse(true, nil), spliceChanged
@@ -921,22 +926,23 @@ func (m *Manager) stopProcessLocked(clearConfig bool) error {
 	return nil
 }
 
-func (m *Manager) refreshVersion() {
+func (m *Manager) refreshVersion() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	output, err := exec.CommandContext(ctx, m.xrayBin, "version").Output()
 	if err != nil {
-		return
+		return ""
 	}
 	version := parseVersionLine(string(output))
 	if version == "" {
-		return
+		return ""
 	}
 
 	m.mu.Lock()
 	m.xrayVersion = &version
 	m.mu.Unlock()
+	return version
 }
 
 var xraySemverRe = regexp.MustCompile(`\d+\.\d+\.\d+`)
