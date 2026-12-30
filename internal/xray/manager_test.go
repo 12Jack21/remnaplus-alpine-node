@@ -211,3 +211,59 @@ func TestParseVersionLine(t *testing.T) {
 		t.Fatalf("XRAY_CORE_VERSION override = %q, want 26.3.27", got)
 	}
 }
+
+func TestReadinessRequiresCurrentProcess(t *testing.T) {
+	p := &processState{}
+	m := &Manager{process: p}
+	if !m.processAliveLocked(p) {
+		t.Fatal("current process rejected")
+	}
+	m.process = &processState{}
+	if m.processAliveLocked(p) {
+		t.Fatal("replaced process accepted")
+	}
+	m.process = p
+	p.markExited(nil)
+	if m.processAliveLocked(p) {
+		t.Fatal("exited process accepted")
+	}
+}
+
+func TestHealthIgnoresSupersededPing(t *testing.T) {
+	version := "test"
+	p := &processState{}
+	m := &Manager{xrayVersion: &version, process: p, runningConfigJSON: "{}"}
+	for _, current := range []bool{false, true} {
+		got := m.health(func(context.Context) bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.process = &processState{}
+			m.xrayOnline = current
+			return !current
+		})
+		if got.XrayInternalStatusCached != current || m.xrayOnline != current {
+			t.Fatal("ping for previous core overwrote current health")
+		}
+	}
+}
+
+func TestReadinessStopCancelsProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &Manager{cancelReadiness: cancel}
+	if !m.Stop(false).IsStopped || ctx.Err() != context.Canceled {
+		t.Fatal("stop did not interrupt pending readiness")
+	}
+}
+
+func TestHealthCannotPublishProvisionalCore(t *testing.T) {
+	version := "test"
+	m := &Manager{xrayVersion: &version, process: &processState{}}
+	got := m.health(func(context.Context) bool {
+		t.Fatal("health ping raced the startup probe")
+		return true
+	})
+	if got.XrayInternalStatusCached || m.xrayOnline {
+		t.Fatal("health published an unconfirmed process")
+	}
+}
