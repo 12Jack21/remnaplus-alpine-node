@@ -107,3 +107,21 @@ func TestPersistedStartKeepsSpliceChoice(t *testing.T) {
 		t.Fatalf("splice choice lost across a reboot: %#v, %v", restored, err)
 	}
 }
+
+func TestStopSupersedesDelayedSpliceRollback(t *testing.T) {
+	m, record := spliceManager(t)
+	origin := m.startOrigin()
+	m.Stop(true)
+	req := StartRequest{XrayConfig: clientConfig()}
+	req.Internals.ForceRestart = true
+	if result, _ := m.startOnce(context.Background(), req, origin); result.IsStarted || result.Error == nil {
+		t.Fatal("stale rollback admitted")
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Fatal("stale rollback spawned a process")
+	}
+	m.Start(context.Background(), req)
+	if startsSeen(t, record) == "" {
+		t.Fatal("new panel request was not admitted")
+	}
+}

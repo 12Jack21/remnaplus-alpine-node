@@ -6,16 +6,26 @@ import (
 	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 )
 
-type startOrigin uint8
+// A switch and both kinds of rollback share the admission of the original
+// request. A later stop invalidates every remaining attempt in that request.
+type startOrigin struct {
+	boot           bool
+	stopGeneration uint64
+}
 
-const (
-	panelStart startOrigin = iota
-	bootStart
-)
+func (m *Manager) startOrigin() startOrigin {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return startOrigin{stopGeneration: m.stopGeneration}
+}
+
+func (m *Manager) supersededLocked(ctx context.Context, origin startOrigin) bool {
+	return origin.stopGeneration != m.stopGeneration || (origin.boot && (m.bootRetired || ctx.Err() != nil))
+}
 
 // Start applies the dashboard configuration to Xray and to the AnyTLS helper.
 func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
-	return m.start(ctx, req, panelStart)
+	return m.start(ctx, req, m.startOrigin())
 }
 
 func (m *Manager) start(ctx context.Context, req StartRequest, origin startOrigin) (response StartResponse) {
@@ -34,7 +44,7 @@ func (m *Manager) start(ctx context.Context, req StartRequest, origin startOrigi
 		}
 		m.mu.RLock()
 		defer m.mu.RUnlock()
-		if m.xrayOnline || (origin == bootStart && (m.bootRetired || ctx.Err() != nil)) {
+		if m.xrayOnline || m.supersededLocked(ctx, origin) {
 			return anytls.Unchanged
 		}
 		return anytls.Stopped

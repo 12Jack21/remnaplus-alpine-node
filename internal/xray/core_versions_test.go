@@ -256,3 +256,63 @@ func TestSwitchRestoresPreviousCoreWhenCandidateDoesNotStart(t *testing.T) {
 		t.Fatalf("core versions = %s", raw)
 	}
 }
+
+func TestStopDuringSwitchRestoresLinkWithoutRollbackStart(t *testing.T) {
+	m, loader := switchManager(t)
+	m.dataDir = t.TempDir()
+	m.xrayOnline = true
+	stock := loader.activeTarget()
+	candidate := loader.versionBinary("26.3.27")
+	fakeCore(t, candidate, "26.3.27", false)
+	for _, path := range []string{stock, candidate} {
+		script, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		action := "exec sleep 15"
+		if path == stock {
+			action = "touch '" + filepath.Join(m.dataDir, "rollback") + "'"
+		}
+		if err := os.WriteFile(path, []byte(strings.Replace(string(script), "exit 1", action, 1)), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.SwitchCoreVersion(context.Background(), "26.3.27", StartRequest{XrayConfig: map[string]any{"inbounds": []any{}}})
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.RLock()
+		waiting := m.cancelReadiness != nil
+		m.mu.RUnlock()
+		if waiting {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("switch exited before readiness: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			m.Stop(true)
+			t.Fatal("no readiness wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !m.Stop(true).IsStopped {
+		t.Fatal("stop failed")
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "interrupted by stop") {
+		t.Fatalf("switch result %v", err)
+	}
+	if loader.activeTarget() != stock {
+		t.Fatal("selection not restored")
+	}
+	for _, name := range []string{"rollback", persistedStartFile} {
+		if _, err := os.Stat(filepath.Join(m.dataDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s after stop", name)
+		}
+	}
+}

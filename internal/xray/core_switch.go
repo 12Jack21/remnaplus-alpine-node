@@ -28,6 +28,7 @@ func (m *Manager) SwitchCoreVersion(ctx context.Context, version string, req Sta
 		return CoreSwitchResponse{}, errors.New("an Xray version switch is already in progress")
 	}
 	defer m.coreSwitchMu.Unlock()
+	origin := m.startOrigin()
 	loader := m.coreLoader
 	if !loader.versionsEnabled() {
 		return CoreSwitchResponse{}, errCoreSwitchUnsupported
@@ -70,7 +71,7 @@ func (m *Manager) SwitchCoreVersion(ctx context.Context, version string, req Sta
 	}
 	switchReq := req
 	switchReq.Internals.ForceRestart = true
-	started := m.Start(ctx, switchReq)
+	started := m.start(ctx, switchReq, origin)
 	m.mu.RLock()
 	running := ""
 	if m.xrayVersion != nil {
@@ -93,8 +94,11 @@ func (m *Manager) SwitchCoreVersion(ctx context.Context, version string, req Sta
 		return CoreSwitchResponse{}, fmt.Errorf("switch failed (%s) and the previous core could not be restored: %w; operator recovery is required", reason, err)
 	}
 	if online {
-		rollback := m.Start(ctx, switchReq)
+		rollback := m.start(ctx, switchReq, origin)
 		if !rollback.IsStarted {
+			if m.startOrigin() != origin {
+				return CoreSwitchResponse{}, fmt.Errorf("switch interrupted by stop: previous core selection restored")
+			}
 			return CoreSwitchResponse{}, fmt.Errorf("switch failed (%s) and the previous core did not restart; operator recovery is required", reason)
 		}
 	}

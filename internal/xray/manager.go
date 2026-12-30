@@ -70,6 +70,7 @@ type Manager struct {
 	startProcessing  bool
 	bootRetired      bool // A successful apply or stop ends recovery for this process.
 	cancelReadiness  context.CancelFunc
+	stopGeneration   uint64
 	lastStartRequest *StartRequest
 	currentConfig    map[string]any
 	// currentConfigJSON caches the serialized form served via the internal
@@ -254,8 +255,11 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest, origin startO
 	defer m.lifecycleMu.Unlock()
 
 	// An earlier check cannot cover a stop or full apply while waiting for the helper.
-	if origin == bootStart && (m.bootRecoveryDone() || ctx.Err() != nil) {
-		return StartResponse{}, false
+	m.mu.RLock()
+	superseded := m.supersededLocked(ctx, origin)
+	m.mu.RUnlock()
+	if superseded {
+		return m.startResponse(false, stringPtr("start superseded")), false
 	}
 
 	fullConfig := generateAPIConfig(req.XrayConfig, m.xtlsSocket, m.torrentBlockerOptions(), m.warpProbePort)
@@ -324,6 +328,13 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest, origin startO
 	m.runPreStart()
 
 	m.mu.Lock()
+	if origin.stopGeneration != m.stopGeneration {
+		if spliceChanged {
+			m.spliceEnabled = !splice
+		}
+		m.mu.Unlock()
+		return m.startResponse(false, stringPtr("start superseded")), false
+	}
 	process, err := m.startProcessLocked(managedPumps)
 	if err != nil {
 		m.xrayOnline = false
@@ -341,7 +352,6 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest, origin startO
 	started := waitForGRPC(readyCtx, process, m.PingXrayGRPC)
 
 	m.mu.Lock()
-	stopped := m.cancelReadiness == nil
 	m.cancelReadiness = nil
 	ready := started && readyCtx.Err() == nil && m.processAliveLocked(process)
 	cancel()
@@ -362,7 +372,7 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest, origin startO
 	}
 	// An explicit stop wins over a splice rollback. Preserve the previous
 	// setting without starting another child after the stop completes.
-	if stopped && spliceChanged {
+	if origin.stopGeneration != m.stopGeneration && spliceChanged {
 		m.spliceEnabled = !splice
 		spliceChanged = false
 	}
@@ -450,6 +460,7 @@ func (m *Manager) flushPersistedStart() {
 func (m *Manager) Stop(clearPersist bool) (response StopResponse) {
 	// Wake a pending start before waiting for the helper and lifecycle locks.
 	m.mu.Lock()
+	m.stopGeneration++
 	if m.cancelReadiness != nil {
 		m.cancelReadiness()
 		m.cancelReadiness = nil
@@ -550,7 +561,9 @@ func (m *Manager) restoreAttempt(ctx context.Context, req StartRequest) bool {
 		return false
 	}
 	defer m.coreSwitchMu.Unlock()
-	resp := m.start(ctx, req, bootStart)
+	origin := m.startOrigin()
+	origin.boot = true
+	resp := m.start(ctx, req, origin)
 	if resp.IsStarted {
 		log.Printf("restore rw-core succeeded")
 		return true
@@ -892,6 +905,7 @@ func (m *Manager) stopProcessLocked(clearConfig bool) error {
 		select {
 		case <-process.done:
 		case <-time.After(5 * time.Second):
+			m.xrayOnline = false
 			return errors.New("timed out stopping rw-core process")
 		}
 	}
