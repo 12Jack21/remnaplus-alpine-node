@@ -14,6 +14,7 @@ import (
 
 	"github.com/12Jack21/remnaplus-alpine-node/internal/auditlog"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/backtrace"
+	"github.com/12Jack21/remnaplus-alpine-node/internal/nodehandler"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/snihealth"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/stats"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/warp"
@@ -340,5 +341,15 @@ func TestHandleNodeRoutesBacktraceRejectsGet(t *testing.T) {
 	server.handleNodeRoutes(recorder, httptest.NewRequest(http.MethodGet, "/node/backtrace/run", nil))
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", recorder.Code)
+	}
+}
+
+func TestInboundUserLookupOfflineIsNotAbsence(t *testing.T) {
+	server := &Server{handlerService: nodehandler.NewService(&xray.Manager{}, nil, nil)}
+	req := httptest.NewRequest(http.MethodPost, "/node/handler/get-inbound-users", strings.NewReader(`{"tag":"demo","username":"100000"}`))
+	rec := httptest.NewRecorder()
+	server.handleNodeRoutes(rec, req)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), `"errorCode":"A014"`) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

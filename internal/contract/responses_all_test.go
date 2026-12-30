@@ -455,10 +455,12 @@ func testRemoveUserResponseShape(t *testing.T) {
 
 func testGetInboundUsersResponseShape(t *testing.T) {
 	service := handlerService()
-	req := httptest.NewRequest(http.MethodPost, "/node/handler/get-inbound-users", strings.NewReader(`{"tag":"in-1"}`))
-	rec := httptest.NewRecorder()
-	service.HandleGetInboundUsers(rec, req, writeTestJSON)
-	assertJSONPathArray(t, rec.Body.Bytes(), "response.users")
+	for _, body := range []string{`{"tag":"in-1"}`, `{"tag":"in-1","username":"100000"}`} {
+		req := httptest.NewRequest(http.MethodPost, "/node/handler/get-inbound-users", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		service.HandleGetInboundUsers(rec, req, writeTestJSON)
+		assertJSONPathArray(t, rec.Body.Bytes(), "response.users")
+	}
 }
 
 func testAddUsersResponseShape(t *testing.T) {

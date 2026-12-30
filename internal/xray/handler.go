@@ -95,13 +95,31 @@ func (m *Manager) HandlerRemoveUser(ctx context.Context, tag, username string) x
 	return api.RemoveUser(ctx, tag, username)
 }
 
-func (m *Manager) HandlerGetInboundUsers(ctx context.Context, tag string) ([]xtls.InboundUser, xtls.HandlerResult) {
+func (m *Manager) HandlerGetInboundUsers(ctx context.Context, tag, username string) ([]xtls.InboundUser, xtls.HandlerResult) {
+	m.mu.RLock()
+	process := m.process
+	m.mu.RUnlock()
 	api, closeFn, err := m.handlerAPI(ctx)
 	if err != nil {
 		return nil, xtls.HandlerResult{OK: false, Message: err.Error()}
 	}
 	defer closeFn()
-	return api.GetInboundUsers(ctx, tag)
+	users, result := api.GetInboundUsers(ctx, tag, username)
+	if result.OK && username != "" {
+		// A replacement core can listen on the same socket. Its answer cannot
+		// confirm a mutation on the previous process.
+		m.mu.RLock()
+		current := process != nil && m.process == process && m.xrayOnline
+		if current {
+			exited, _ := process.exitStatus()
+			current = !exited
+		}
+		m.mu.RUnlock()
+		if !current {
+			return nil, xtls.HandlerResult{Message: "xray process changed during user lookup"}
+		}
+	}
+	return users, result
 }
 
 func (m *Manager) HandlerGetInboundUsersCount(ctx context.Context, tag string) (int64, xtls.HandlerResult) {

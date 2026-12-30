@@ -112,24 +112,62 @@ func (h *HandlerAPI) RemoveUser(ctx context.Context, tag, username string) Handl
 	return HandlerResult{OK: false, Message: grpcErrorMessage(err)}
 }
 
-func (h *HandlerAPI) GetInboundUsers(ctx context.Context, tag string) ([]InboundUser, HandlerResult) {
-	resp, err := h.client.GetInboundUsers(ctx, &proxcommand.GetInboundUserRequest{Tag: tag})
+func (h *HandlerAPI) GetInboundUsers(ctx context.Context, tag, username string) ([]InboundUser, HandlerResult) {
+	req := &proxcommand.GetInboundUserRequest{Tag: tag, Email: username}
+	resp, err := h.client.GetInboundUsers(ctx, req)
 	if err != nil {
-		return nil, HandlerResult{OK: false, Message: grpcErrorMessage(err)}
+		return nil, HandlerResult{Message: grpcErrorMessage(err)}
 	}
 
-	users := make([]InboundUser, 0, len(resp.GetUsers()))
-	for _, user := range resp.GetUsers() {
-		if user == nil {
-			continue
+	if username != "" {
+		// Xray encodes a missing result as a single empty protobuf User.
+		// Older cores may ignore Email and return their entire list.
+		if rows := resp.GetUsers(); len(rows) == 1 && emptyInboundUser(rows[0]) {
+			return []InboundUser{}, HandlerResult{OK: true}
 		}
-		users = append(users, InboundUser{
-			Username: user.GetEmail(),
-			Email:    user.GetEmail(),
-			Level:    user.GetLevel(),
-		})
+		matches, valid := inboundUsers(resp.GetUsers(), username)
+		if valid && len(matches) > 0 {
+			return matches, HandlerResult{OK: true}
+		}
+		// An ambiguous answer cannot prove removal. Confirm against one
+		// authoritative scan with the original context, never retry RPC errors.
+		resp, err = h.client.GetInboundUsers(ctx, &proxcommand.GetInboundUserRequest{Tag: tag})
+		if err != nil {
+			return nil, HandlerResult{Message: grpcErrorMessage(err)}
+		}
+	}
+	users, valid := inboundUsers(resp.GetUsers(), username)
+	if !valid || resp == nil {
+		return nil, HandlerResult{Message: "invalid inbound users response"}
 	}
 	return users, HandlerResult{OK: true}
+}
+
+func emptyInboundUser(user *protocol.User) bool {
+	return user != nil && user.Email == "" && user.Level == 0 &&
+		user.Account == nil && len(user.ProtoReflect().GetUnknown()) == 0
+}
+
+func inboundUsers(rows []*protocol.User, username string) ([]InboundUser, bool) {
+	size := len(rows)
+	if username != "" {
+		size = 1
+	}
+	users := make([]InboundUser, 0, size)
+	for _, user := range rows {
+		if username != "" {
+			if user.GetEmail() == "" {
+				return nil, false
+			}
+			if user.Email != username {
+				continue
+			}
+		}
+		if user != nil {
+			users = append(users, InboundUser{Username: user.Email, Email: user.Email, Level: user.Level})
+		}
+	}
+	return users, true
 }
 
 func (h *HandlerAPI) GetInboundUsersCount(ctx context.Context, tag string) (int64, HandlerResult) {
