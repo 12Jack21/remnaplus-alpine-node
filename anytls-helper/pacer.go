@@ -16,12 +16,14 @@ const (
 	bigPiece   = 16 << 10
 )
 
-// oneCPU means that Xray and the helper take turns, so Xray cannot fill the socket during a wait.
+// oneCPU means that Xray and the helper take turns. A CPU limit on a larger machine does not count:
+// they still run at the same time there.
 var oneCPU = runtime.NumCPU() == 1
 
 // pacer lets data collect during a bulk transfer. Over a real network a transfer arrives in many
-// small pieces, and handling each piece on its own costs several times the CPU. Short exchanges
-// are never delayed: a transfer counts as bulk after 64 KiB without a gap.
+// small pieces, and handling each piece on its own costs several times the CPU. A transfer counts
+// as bulk after 64 KiB without a gap, so short exchanges are not delayed. Only one that shares its
+// session with a bulk upload can be, by the longest wait.
 //
 // The wait follows the speed of the transfer. A fixed one would limit it: the local socket to Xray
 // holds about 180 KiB, so Xray would fill it early and then stand still until the wait is over.

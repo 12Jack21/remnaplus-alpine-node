@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -239,8 +240,9 @@ func TestSlowBulkTransfersAreComplete(t *testing.T) {
 	must(t, err)
 	io.WriteString(down, "x")
 	down.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if got, _ := io.ReadAll(down); !bytes.Equal(got, content) {
-		t.Errorf("download: got %d of %d bytes", len(got), len(content))
+	// The library reports the end of a stream as an error too.
+	if got, err := io.ReadAll(down); errors.Is(err, os.ErrDeadlineExceeded) || !bytes.Equal(got, content) {
+		t.Errorf("download: got %d of %d bytes and %v", len(got), len(content), err)
 	}
 	up, err := client.CreateProxy(context.Background(), M.ParseSocksaddr("up.example:80"))
 	must(t, err)
