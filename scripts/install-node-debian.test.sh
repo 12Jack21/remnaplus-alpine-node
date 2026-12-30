@@ -46,7 +46,7 @@ require "$xray_installer" 'remnanode-xray\.XXXXXX'
 require "$xray_installer" "trap 'rm -rf --.*EXIT"
 
 mkdir -p "$tmp/bin"
-for command_name in apt-get systemctl vnstat ss ip; do
+for command_name in apt-get systemctl vnstat ss ip unzip; do
   command_path="$tmp/bin/$command_name"
   {
     echo '#!/usr/bin/env bash'
