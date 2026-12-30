@@ -44,7 +44,7 @@ func (s *stubProvider) HandlerAddShadowsocks2022User(context.Context, string, st
 func (s *stubProvider) HandlerAddHysteriaUser(context.Context, string, string, string, uint32) xtls.HandlerResult {
 	return xtls.HandlerResult{OK: true}
 }
-func (s *stubProvider) HandlerGetInboundUsers(context.Context, string) ([]xtls.InboundUser, xtls.HandlerResult) {
+func (s *stubProvider) HandlerGetInboundUsers(context.Context, string, string) ([]xtls.InboundUser, xtls.HandlerResult) {
 	return nil, xtls.HandlerResult{OK: true}
 }
 func (s *stubProvider) HandlerGetInboundUsersCount(context.Context, string) (int64, xtls.HandlerResult) {
@@ -203,7 +203,7 @@ func (failingInboundProvider) HandlerAddShadowsocks2022User(context.Context, str
 func (failingInboundProvider) HandlerAddHysteriaUser(context.Context, string, string, string, uint32) xtls.HandlerResult {
 	return xtls.HandlerResult{OK: true}
 }
-func (failingInboundProvider) HandlerGetInboundUsers(context.Context, string) ([]xtls.InboundUser, xtls.HandlerResult) {
+func (failingInboundProvider) HandlerGetInboundUsers(context.Context, string, string) ([]xtls.InboundUser, xtls.HandlerResult) {
 	return nil, xtls.HandlerResult{OK: true}
 }
 func (failingInboundProvider) HandlerGetInboundUsersCount(context.Context, string) (int64, xtls.HandlerResult) {
@@ -255,5 +255,57 @@ func TestHandleAddUserReportsFailureWhenAllFail(t *testing.T) {
 	}
 	if resp.Response.Success {
 		t.Fatal("expected add-user failure when all operations fail")
+	}
+}
+
+type lookupProvider struct {
+	stubProvider
+	tag, username string
+}
+
+func (p *lookupProvider) HandlerGetInboundUsers(_ context.Context, tag, username string) ([]xtls.InboundUser, xtls.HandlerResult) {
+	p.tag, p.username = tag, username
+	var users []xtls.InboundUser
+	for _, name := range []string{"000001", "100000"} {
+		if username == "" || username == name {
+			users = append(users, xtls.InboundUser{Email: name, Username: name})
+		}
+	}
+	return users, xtls.HandlerResult{OK: true}
+}
+
+func TestInboundUserLookup(t *testing.T) {
+	boundary := strings.Repeat("🌐", 127) + "a"
+	for _, tc := range []struct {
+		name, body, username string
+		status, bytes        int
+	}{
+		{"all", `{"tag":"demo"}`, "", 200, 103},
+		{"hit", `{"tag":"demo","username":"000001"}`, "000001", 200, 64},
+		{"miss", `{"tag":"demo","username":"absent"}`, "absent", 200, 26},
+		{"255 UTF-16 units", `{"tag":"demo","username":"` + boundary + `"}`, boundary, 200, 26},
+		{"256 UTF-16 units", `{"tag":"demo","username":"` + boundary + `x"}`, "", 400, 0},
+		{"null", `{"tag":"demo","username":null}`, "", 400, 0},
+		{"empty", `{"tag":"demo","username":""}`, "", 400, 0},
+		{"number", `{"tag":"demo","username":123}`, "", 400, 0},
+		{"missing tag", `{"username":"100000"}`, "", 400, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &lookupProvider{}
+			service := nodehandler.NewService(p, nil, nil)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/node/handler/get-inbound-users", strings.NewReader(tc.body))
+			service.HandleGetInboundUsers(rec, req, writeJSON)
+			if rec.Code != tc.status {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if tc.status == http.StatusOK {
+				if p.tag != "demo" || p.username != tc.username || rec.Body.Len() != tc.bytes {
+					t.Fatalf("lookup=(%q,%q) body=%s", p.tag, p.username, rec.Body.String())
+				}
+			} else if p.tag != "" || p.username != "" {
+				t.Fatal("invalid request reached provider")
+			}
+		})
 	}
 }

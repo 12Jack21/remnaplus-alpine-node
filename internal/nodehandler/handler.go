@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"unicode/utf16"
 
 	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/connections"
@@ -23,7 +24,7 @@ type Provider interface {
 	HandlerAddShadowsocksUser(ctx context.Context, tag, username, password string, cipherType int, ivCheck bool, level uint32) xtls.HandlerResult
 	HandlerAddShadowsocks2022User(ctx context.Context, tag, username, key string, level uint32) xtls.HandlerResult
 	HandlerAddHysteriaUser(ctx context.Context, tag, username, auth string, level uint32) xtls.HandlerResult
-	HandlerGetInboundUsers(ctx context.Context, tag string) ([]xtls.InboundUser, xtls.HandlerResult)
+	HandlerGetInboundUsers(ctx context.Context, tag, username string) ([]xtls.InboundUser, xtls.HandlerResult)
 	HandlerGetInboundUsersCount(ctx context.Context, tag string) (int64, xtls.HandlerResult)
 }
 
@@ -271,13 +272,44 @@ func (s *Service) HandleGetInboundUsersCount(w http.ResponseWriter, r *http.Requ
 	}{Count: count}})
 }
 
+// The dashboard schema measures JavaScript string length in UTF-16 code units.
+func validLookupUsername(username string) bool {
+	units := 0
+	for _, r := range username {
+		units += utf16.RuneLen(r)
+		if units > 255 {
+			return false
+		}
+	}
+	return units > 0
+}
+
 func (s *Service) HandleGetInboundUsers(w http.ResponseWriter, r *http.Request, write writeJSONFn) {
-	var req tagRequest
+	var req struct {
+		Tag      string          `json:"tag"`
+		Username json.RawMessage `json:"username"`
+	}
 	if !decodeBody(r, &req) {
 		writeError(write, w, "invalid JSON body")
 		return
 	}
 
+	// Omission asks for a full drift scan. Never expand an invalid selector into one.
+	var username string
+	if req.Username != nil {
+		if json.Unmarshal(req.Username, &username) != nil || !validLookupUsername(username) {
+			writeError(write, w, "invalid username")
+			return
+		}
+		if req.Tag == "" {
+			writeError(write, w, "tag is required")
+			return
+		}
+		if s.provider == nil {
+			writeHandlerAPIError(write, w, errFailedInboundUsers, "")
+			return
+		}
+	}
 	if s.provider == nil || req.Tag == "" {
 		write(w, http.StatusOK, envelope[struct {
 			Users []xtls.InboundUser `json:"users"`
@@ -286,7 +318,7 @@ func (s *Service) HandleGetInboundUsers(w http.ResponseWriter, r *http.Request, 
 		}{Users: []xtls.InboundUser{}}})
 		return
 	}
-	users, result := s.provider.HandlerGetInboundUsers(r.Context(), req.Tag)
+	users, result := s.provider.HandlerGetInboundUsers(r.Context(), req.Tag, username)
 	if !result.OK {
 		writeHandlerAPIError(write, w, errFailedInboundUsers, handlerErrorMessage(result.Message, errFailedInboundUsers.Message))
 		return
