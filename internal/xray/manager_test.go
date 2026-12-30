@@ -403,3 +403,19 @@ func TestVerifiedSelectorTags(t *testing.T) {
 		t.Fatalf("unexpected verified tags %v", tags)
 	}
 }
+
+func TestHealthIgnoresLatePingAfterStopTimeout(t *testing.T) {
+	version := "test"
+	m := &Manager{xrayVersion: &version, process: &processState{}, runningConfigJSON: "{}", xrayOnline: true}
+	got := m.health(func(context.Context) bool {
+		// A stop timeout leaves the child tracked while retiring its published state.
+		m.mu.Lock()
+		m.runningConfigJSON = ""
+		m.xrayOnline = false
+		m.mu.Unlock()
+		return true
+	})
+	if got.XrayInternalStatusCached {
+		t.Fatal("late ping republished a stopping child")
+	}
+}

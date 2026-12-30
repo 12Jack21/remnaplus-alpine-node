@@ -608,7 +608,7 @@ func (m *Manager) health(ping func(context.Context) bool) HealthResponse {
 		online := ping(pingCtx)
 		cancel()
 		m.mu.Lock()
-		if m.process == process {
+		if m.process == process && m.runningConfigJSON != "" {
 			m.xrayOnline = online && m.processAliveLocked(process)
 		}
 		m.mu.Unlock()
