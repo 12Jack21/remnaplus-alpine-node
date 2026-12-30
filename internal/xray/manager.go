@@ -68,6 +68,7 @@ type Manager struct {
 	xrayVersion      *string
 	xrayOnline       bool
 	startProcessing  bool
+	cancelReadiness  context.CancelFunc
 	lastStartRequest *StartRequest
 	currentConfig    map[string]any
 	// currentConfigJSON caches the serialized form served via the internal
@@ -88,7 +89,7 @@ type Manager struct {
 
 type processState struct {
 	cmd     *exec.Cmd
-	done    chan error
+	done    chan struct{}
 	stdout  io.WriteCloser
 	stderr  io.WriteCloser
 	managed []*managedLogPump
@@ -327,12 +328,18 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response Sta
 	}
 	m.process = process
 	m.xrayOnline = false
+	readyCtx, cancel := context.WithTimeout(ctx, m.grpcStartupTimeout())
+	m.cancelReadiness = cancel
 	m.mu.Unlock()
 
-	started := m.waitForGRPC(ctx, m.grpcStartupTimeout())
+	started := waitForGRPC(readyCtx, process, m.PingXrayGRPC)
 
 	m.mu.Lock()
-	if started {
+	stopped := m.cancelReadiness == nil
+	m.cancelReadiness = nil
+	ready := started && readyCtx.Err() == nil && m.processAliveLocked(process)
+	cancel()
+	if ready {
 		m.xrayOnline = true
 		m.runningConfigJSON = string(fullConfigJSON)
 		m.runningConfigCapturedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -343,12 +350,20 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response Sta
 		log.Printf("xray/start succeeded: rw-core online on gRPC @%s", m.xtlsSocket)
 		return m.startResponse(true, nil), spliceChanged
 	}
-	_ = m.stopProcessLocked(false)
-	m.xrayOnline = false
+	if m.process == process {
+		_ = m.stopProcessLocked(false)
+		m.xrayOnline = false
+	}
+	// An explicit stop wins over a splice rollback. Preserve the previous
+	// setting without starting another child after the stop completes.
+	if stopped && spliceChanged {
+		m.spliceEnabled = !splice
+		spliceChanged = false
+	}
 	m.mu.Unlock()
 
 	message := fmt.Sprintf("xray gRPC API on @%s did not become reachable within %s (see %s/xray.err.log)", m.xtlsSocket, m.grpcStartupTimeout(), m.logDir)
-	if hint := m.rwCoreExitHint(); hint != "" {
+	if hint := process.exitHint(); hint != "" {
 		message += "; " + hint
 	}
 	if tail := tailLogFile(filepath.Join(m.logDir, "xray.err.log"), 3); tail != "" {
@@ -426,6 +441,13 @@ func (m *Manager) flushPersistedStart() {
 // boot config is removed so the node stays disabled after reboot. Process shutdown
 // must pass clearPersist=false so RestoreOnBoot can recover rw-core on next start.
 func (m *Manager) Stop(clearPersist bool) (response StopResponse) {
+	// Wake a pending start before waiting for the helper and lifecycle locks.
+	m.mu.Lock()
+	if m.cancelReadiness != nil {
+		m.cancelReadiness()
+		m.cancelReadiness = nil
+	}
+	m.mu.Unlock()
 	m.anytls.Stop(func() { response = m.stopCore(clearPersist) })
 	return response
 }
@@ -511,6 +533,10 @@ func (m *Manager) RestoreOnBoot(ctx context.Context) {
 }
 
 func (m *Manager) Health() HealthResponse {
+	return m.health(m.PingXrayGRPC)
+}
+
+func (m *Manager) health(ping func(context.Context) bool) HealthResponse {
 	m.mu.RLock()
 	versionKnown := m.xrayVersion != nil
 	m.mu.RUnlock()
@@ -522,20 +548,26 @@ func (m *Manager) Health() HealthResponse {
 
 	m.mu.RLock()
 	process := m.process
-	cached := m.xrayOnline
-	version := m.xrayVersion
+	published := process != nil && m.runningConfigJSON != ""
 	m.mu.RUnlock()
 
-	online := cached
-	if process != nil || cached {
+	// Only the startup probe can publish a new process. A health RPC may
+	// complete after a replacement has taken over the same socket.
+	if published {
 		pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		online = m.PingXrayGRPC(pingCtx)
+		online := ping(pingCtx)
 		cancel()
+		m.mu.Lock()
+		if m.process == process {
+			m.xrayOnline = online && m.processAliveLocked(process)
+		}
+		m.mu.Unlock()
 	}
 
-	m.mu.Lock()
-	m.xrayOnline = online
-	m.mu.Unlock()
+	m.mu.RLock()
+	online := m.xrayOnline
+	version := m.xrayVersion
+	m.mu.RUnlock()
 
 	return HealthResponse{
 		IsAlive:                  true,
@@ -652,7 +684,7 @@ func (m *Manager) startProcessLocked(managedPumps []*managedLogPump) (*processSt
 
 	process := &processState{
 		cmd:     cmd,
-		done:    make(chan error, 1),
+		done:    make(chan struct{}),
 		stdout:  stdout,
 		stderr:  stderr,
 		managed: managedPumps,
@@ -664,16 +696,15 @@ func (m *Manager) startProcessLocked(managedPumps []*managedLogPump) (*processSt
 
 func (m *Manager) monitorProcess(process *processState) {
 	err := process.cmd.Wait()
+	process.markExited(err)
 	_ = process.stdout.Close()
 	_ = process.stderr.Close()
 	for _, pump := range process.managed {
 		pump.close()
 	}
-	process.markExited(err)
 	if err != nil {
 		log.Printf("rw-core exited: %v", err)
 	}
-	process.done <- err
 	close(process.done)
 
 	m.mu.Lock()
@@ -697,14 +728,16 @@ func (p *processState) exitStatus() (exited bool, err error) {
 	return p.exited, p.exitErr
 }
 
-func (m *Manager) rwCoreExitHint() string {
-	m.mu.RLock()
-	process := m.process
-	m.mu.RUnlock()
-	if process == nil {
-		return "rw-core is not running"
+func (m *Manager) processAliveLocked(p *processState) bool {
+	if p == nil || m.process != p {
+		return false
 	}
-	exited, err := process.exitStatus()
+	exited, _ := p.exitStatus()
+	return !exited
+}
+
+func (p *processState) exitHint() string {
+	exited, err := p.exitStatus()
 	if !exited {
 		return ""
 	}

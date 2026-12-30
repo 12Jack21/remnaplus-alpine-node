@@ -136,24 +136,38 @@ func (m *Manager) GetUsersIPList(ctx context.Context) ([]xtls.UserIPEntry, error
 	return api.GetUsersIPList(ctx)
 }
 
-func (m *Manager) waitForGRPC(ctx context.Context, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		// Any hint means the process is gone; waiting longer only delays a rollback.
-		if m.rwCoreExitHint() != "" {
-			return false
+// waitForGRPC probes the real API immediately. Fast connection failures are
+// common while the socket is opening. After the first 300ms use the regular
+// two-second retry cadence, even if the initial RPC itself was slow.
+func waitForGRPC(ctx context.Context, process *processState, ping func(context.Context) bool) bool {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Also interrupt an outstanding RPC if this particular child exits.
+	go func() {
+		select {
+		case <-process.done:
+			cancel()
+		case <-ctx.Done():
 		}
-		if m.PingXrayGRPC(ctx) {
-			return true
+	}()
+
+	started := time.Now()
+	delay := 20 * time.Millisecond
+	for ctx.Err() == nil {
+		if ping(ctx) {
+			return ctx.Err() == nil
 		}
-		// Align official @remnawave/node pRetry: 2s between gRPC readiness attempts.
-		timer := time.NewTimer(2 * time.Second)
+		if delay > 160*time.Millisecond || time.Since(started) >= 300*time.Millisecond {
+			delay = 2 * time.Second
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return false
 		case <-timer.C:
 		}
+		delay *= 2
 	}
 	return false
 }
