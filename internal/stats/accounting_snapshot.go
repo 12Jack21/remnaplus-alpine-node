@@ -313,17 +313,17 @@ func (s *AccountingSnapshotService) write(value accountingJournal) error {
 	if err := os.MkdirAll(directory, 0750); err != nil {
 		return err
 	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
 	temp := s.path + "." + accountingID() + ".tmp"
 	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp)
-	if _, err = file.Write(data); err == nil {
+	// This private JSON file never enters HTML. Keep Xray's >>> separators
+	// literal and encode straight to the temporary file to avoid a second copy.
+	encoder := json.NewEncoder(file)
+	encoder.SetEscapeHTML(false)
+	if err = encoder.Encode(value); err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
