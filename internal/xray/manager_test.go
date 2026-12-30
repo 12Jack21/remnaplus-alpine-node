@@ -388,3 +388,18 @@ func TestProbeInputsAfterSameHashApply(t *testing.T) {
 		t.Fatal("probes did not use the newly applied current config")
 	}
 }
+
+func TestVerifiedSelectorTags(t *testing.T) {
+	config := map[string]any{"inbounds": []any{
+		map[string]any{"tag": "a", "protocol": "vless"},
+		map[string]any{"tag": "b", "protocol": "trojan"},
+	}}
+	for _, version := range []string{"", "26.6.27", "custom"} {
+		if tags := verifiedSelectorTags(version, config); len(tags) != 0 {
+			t.Fatalf("unverified version %q enabled tags %v", version, tags)
+		}
+	}
+	if tags := verifiedSelectorTags("26.10.31", config); len(tags) != 1 || tags[0] != "a" {
+		t.Fatalf("unexpected verified tags %v", tags)
+	}
+}

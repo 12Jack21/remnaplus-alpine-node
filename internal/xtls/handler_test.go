@@ -115,7 +115,7 @@ func TestGetInboundUsersSelector(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &lookupClient{rows: tc.rows, full: tc.full, err: tc.err}
 			api := &HandlerAPI{client: client}
-			got, res := api.GetInboundUsers(t.Context(), "demo", tc.target)
+			got, res := api.GetInboundUsers(t.Context(), "demo", tc.target, true)
 			if res.OK != (tc.want != nil) || !reflect.DeepEqual(got, tc.want) || !reflect.DeepEqual(client.calls, tc.calls) {
 				t.Fatalf("users=%v result=%+v calls=%v", got, res, client.calls)
 			}
@@ -124,7 +124,16 @@ func TestGetInboundUsersSelector(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	api := &HandlerAPI{client: &lookupClient{}}
-	if _, res := api.GetInboundUsers(ctx, "demo", "alice"); res.OK {
+	if _, res := api.GetInboundUsers(ctx, "demo", "alice", true); res.OK {
 		t.Fatal("cancelled lookup succeeded")
+	}
+}
+
+func TestUnverifiedSelectorFiltersFullRead(t *testing.T) {
+	client := &lookupClient{rows: []*protocol.User{{}}, full: []*protocol.User{{Email: "Alice"}, {Email: "alice"}}}
+	api := &HandlerAPI{client: client}
+	got, res := api.GetInboundUsers(t.Context(), "demo", "alice", false)
+	if !res.OK || len(got) != 1 || got[0].Username != "alice" || !reflect.DeepEqual(client.calls, []string{"demo/"}) {
+		t.Fatalf("incorrect conservative read: %v %+v %v", got, res, client.calls)
 	}
 }
