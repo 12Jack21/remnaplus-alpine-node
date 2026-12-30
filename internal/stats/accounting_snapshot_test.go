@@ -2,8 +2,13 @@ package stats
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -310,5 +315,111 @@ func TestAccountingSnapshotPreservesMaxInt64AndRebaselines(t *testing.T) {
 	}
 	if len(rebaseline.Outbounds) != 0 || rebaseline.Diagnostics[0].Code != "ACCOUNTING_REBASELINE" {
 		t.Fatalf("unexpected rebaseline: %+v", rebaseline)
+	}
+}
+
+func TestAccountingJournalEncodingCompatibility(t *testing.T) {
+	// This was the exact on-disk encoder before literal counter separators.
+	path := filepath.Join(t.TempDir(), "journal.json")
+	legacy := accountingJournal{Pending: &accountingPending{
+		Generation: "xray-1", SampleID: "old", SampledAt: "2026-12-30T12:00:00Z",
+		Diagnostics: []AccountingDiagnostic{{Code: "EXAMPLE", Message: "<test>&\"\n"}},
+		From:        map[string]string{"user>>>29>>>uplink": "9007199254740993"},
+		To:          map[string]string{"user>>>29>>>traffic>>>uplink": "9007199254740996"},
+	}}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader := &accountingReaderStub{generation: "xray-1", counters: map[string]int64{
+		"user>>>29>>>traffic>>>uplink": 9007199254740997,
+		"inbound>>><a&b>\n>>>downlink": math.MaxInt64,
+	}}
+	service := NewAccountingSnapshotService(reader, path)
+	replayed, err := service.Snapshot(t.Context(), "")
+	if err != nil || !reflect.DeepEqual(replayed, accountingResponse(legacy.Pending, nil)) {
+		t.Fatalf("legacy replay = %+v, err = %v", replayed, err)
+	}
+	next, err := service.Snapshot(t.Context(), replayed.SampleID)
+	if err != nil || len(next.Users) != 1 || next.Users[0].Uplink != "1" || len(next.Inbounds) != 1 || next.Inbounds[0].Downlink != "9223372036854775807" {
+		t.Fatalf("new sample = %+v, err = %v", next, err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A rollback relies on the original json.Unmarshal reader.
+	var rollback accountingJournal
+	if err := json.Unmarshal(raw, &rollback); err != nil {
+		t.Fatal(err)
+	}
+	if rollback.Acknowledged == nil || rollback.Acknowledged.SampleID != "old" || !reflect.DeepEqual(rollback.Acknowledged.Counters, legacy.Pending.To) ||
+		rollback.Pending == nil || !reflect.DeepEqual(accountingResponse(rollback.Pending, nil), next) {
+		t.Fatal("rollback lost the checkpoint or changed pending bytes")
+	}
+}
+
+func TestAccountingJournalSize(t *testing.T) {
+	s := NewAccountingSnapshotService(nil, filepath.Join(t.TempDir(), "journal.json"))
+	counters := make(map[string]string, 2000)
+	for i := range 1000 {
+		for _, dir := range []string{"uplink", "downlink"} {
+			counters[fmt.Sprintf("user>>>%d>>>traffic>>>%s", i, dir)] = "999999"
+		}
+	}
+	journal := accountingJournal{Acknowledged: &accountingCheckpoint{Counters: counters}}
+	for _, copies := range []int{1, 3} {
+		if copies == 3 {
+			journal.Pending = &accountingPending{From: counters, To: counters}
+		}
+		old, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.write(journal); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(s.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Nine '>' per key, five bytes saved each. Encode adds one newline.
+		want := len(old) - copies*len(counters)*9*5 + 1
+		if info.Size() != int64(want) || info.Mode().Perm() != 0600 {
+			t.Fatalf("journal size=%d want=%d permissions=%o", info.Size(), want, info.Mode().Perm())
+		}
+		decoded, err := s.read()
+		if err != nil || !reflect.DeepEqual(decoded, journal) {
+			t.Fatalf("counter maps changed, err=%v", err)
+		}
+	}
+}
+
+type unavailableAccountingReader struct{}
+
+func (unavailableAccountingReader) ReadAccountingCounters(context.Context) (map[string]int64, string, error) {
+	return nil, "", errors.New("offline")
+}
+
+func TestAccountingJournalRestartAfterCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.json")
+	reader := &accountingReaderStub{generation: "xray-1", counters: map[string]int64{"user>>>29>>>uplink": 10}}
+	service := NewAccountingSnapshotService(reader, path)
+	first, err := service.Snapshot(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.reader = unavailableAccountingReader{}
+	if _, err := service.Snapshot(t.Context(), first.SampleID); err == nil {
+		t.Fatal("expected reader failure")
+	}
+	reader.counters["user>>>29>>>uplink"] = 19
+	restarted := NewAccountingSnapshotService(reader, path)
+	next, err := restarted.Snapshot(t.Context(), first.SampleID)
+	if err != nil || len(next.Users) != 1 || next.Users[0].Uplink != "9" || len(next.Diagnostics) != 0 {
+		t.Fatalf("checkpoint lost across restart: %+v err=%v", next, err)
 	}
 }
