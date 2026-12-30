@@ -35,6 +35,7 @@ grep -q 'RNL_BINARY_SHA256_AMD64' "$builder"
 grep -q 'RNL_BINARY_SHA256_ARM64' "$builder"
 grep -q 'git .* archive' "$builder"
 grep -q 'SHA256SUMS' "$builder"
+grep -q 'internal/anytls/embedded/anytls-helper' "$builder"
 
 integration_harness="${repo_root}/test/alpine/run-integration.sh"
 grep -q 'candidate_checksum amd64' "$integration_harness"

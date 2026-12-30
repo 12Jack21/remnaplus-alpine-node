@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xtls/reality"
 )
 
 const (
@@ -27,14 +29,16 @@ type State struct {
 }
 
 type InboundState struct {
-	Tag                 string      `json:"tag"`
-	Listen              string      `json:"listen"`
-	Port                int         `json:"port"`
-	AcceptProxyProtocol bool        `json:"acceptProxyProtocol"`
-	Upstream            string      `json:"upstream"`
-	TLS                 TLSState    `json:"tls"`
-	Decoy               *DecoyState `json:"decoy,omitempty"`
-	Users               []UserState `json:"users"`
+	Tag                 string   `json:"tag"`
+	Listen              string   `json:"listen"`
+	Port                int      `json:"port"`
+	AcceptProxyProtocol bool     `json:"acceptProxyProtocol"`
+	Upstream            string   `json:"upstream"`
+	TLS                 TLSState `json:"tls"`
+	// Reality replaces TLS and the decoy: visitors get a borrowed website.
+	Reality *RealityState `json:"reality,omitempty"`
+	Decoy   *DecoyState   `json:"decoy,omitempty"`
+	Users   []UserState   `json:"users"`
 }
 
 type TLSState struct {
@@ -138,10 +142,26 @@ func (s State) validate() error {
 	return nil
 }
 
-type certificate struct {
-	config      *tls.Config
-	expiresAt   time.Time
+// security is what a connection must pass before the AnyTLS login: our own certificate or REALITY.
+type security struct {
+	tls         *tls.Config
+	reality     *reality.Config
+	expiresAt   time.Time // Zero for REALITY, which has no certificate of ours.
 	fingerprint [sha512.Size256]byte
+}
+
+func (in InboundState) fingerprint() [sha512.Size256]byte {
+	if in.Reality != nil {
+		return in.Reality.fingerprint()
+	}
+	return in.TLS.fingerprint()
+}
+
+func (in InboundState) security() (*security, error) {
+	if in.Reality != nil {
+		return in.Reality.load()
+	}
+	return in.TLS.load()
 }
 
 func (t TLSState) fingerprint() [sha512.Size256]byte {
@@ -149,7 +169,7 @@ func (t TLSState) fingerprint() [sha512.Size256]byte {
 		strings.Join(t.Key, "\n") + "\x00" + strings.Join(t.ALPN, ",")))
 }
 
-func (t TLSState) load() (*certificate, error) {
+func (t TLSState) load() (*security, error) {
 	pair, err := tls.X509KeyPair([]byte(strings.Join(t.Certificate, "\n")), []byte(strings.Join(t.Key, "\n")))
 	if err != nil {
 		// The error of X509KeyPair names no key material.
@@ -168,8 +188,8 @@ func (t TLSState) load() (*certificate, error) {
 	if len(alpn) == 0 {
 		alpn = []string{defaultALPN}
 	}
-	return &certificate{
-		config: &tls.Config{
+	return &security{
+		tls: &tls.Config{
 			Certificates: []tls.Certificate{pair},
 			MinVersion:   tls.VersionTLS12,
 			NextProtos:   alpn,

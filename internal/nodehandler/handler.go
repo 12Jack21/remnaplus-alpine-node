@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/connections"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/xtls"
 )
@@ -29,10 +30,12 @@ type Provider interface {
 type Service struct {
 	provider Provider
 	dropper  *connections.Dropper
+	anytls   *anytls.Service
 }
 
-func NewService(provider Provider, dropper *connections.Dropper) *Service {
-	return &Service{provider: provider, dropper: dropper}
+// NewService takes a nil AnyTLS service on a node without the helper.
+func NewService(provider Provider, dropper *connections.Dropper, helper *anytls.Service) *Service {
+	return &Service{provider: provider, dropper: dropper, anytls: helper}
 }
 
 type envelope[T any] struct {
@@ -46,6 +49,16 @@ type genericResponse struct {
 
 type writeJSONFn func(w http.ResponseWriter, status int, value any)
 
+// syncUsers changes users in Xray and then in the AnyTLS helper.
+func (s *Service) syncUsers(work func(*anytls.Changes) genericResponse) envelope[genericResponse] {
+	var response genericResponse
+	confirmed := s.anytls.UpdateUsers(func(changes *anytls.Changes) { response = work(changes) })
+	if !confirmed && response.Success {
+		response = genericResponse{Error: stringPtr("AnyTLS user update was not confirmed")}
+	}
+	return envelope[genericResponse]{Response: response}
+}
+
 func (s *Service) HandleAddUser(w http.ResponseWriter, r *http.Request, write writeJSONFn) {
 	defer recoverHandler(write, w)
 	var req addUserRequest
@@ -57,7 +70,13 @@ func (s *Service) HandleAddUser(w http.ResponseWriter, r *http.Request, write wr
 		writeError(write, w, "data is required")
 		return
 	}
+	write(w, http.StatusOK, s.syncUsers(func(changes *anytls.Changes) genericResponse {
+		return s.addUser(r.Context(), req, changes)
+	}))
+}
 
+func (s *Service) addUser(ctx context.Context, req addUserRequest, changes *anytls.Changes) genericResponse {
+	changes.Touch(req.Data[0].Username)
 	for _, item := range req.Data {
 		s.provider.AddInboundTag(item.Tag)
 	}
@@ -72,7 +91,7 @@ func (s *Service) HandleAddUser(w http.ResponseWriter, r *http.Request, write wr
 	removalFailed := false
 	if username != "" {
 		for _, tag := range s.provider.InboundTags() {
-			result := s.provider.HandlerRemoveUser(r.Context(), tag, username)
+			result := s.provider.HandlerRemoveUser(ctx, tag, username)
 			removalResults = append(removalResults, result)
 			if !result.OK {
 				removalFailed = true
@@ -83,21 +102,23 @@ func (s *Service) HandleAddUser(w http.ResponseWriter, r *http.Request, write wr
 		}
 	}
 	if removalFailed {
-		write(w, http.StatusOK, envelope[genericResponse]{Response: aggregateResults(removalResults)})
-		return
+		return aggregateResults(removalResults)
 	}
 
 	results := make([]xtls.HandlerResult, 0, len(removalResults)+len(req.Data))
 	results = append(results, removalResults...)
 	for _, item := range req.Data {
-		result := s.addSingleUser(r.Context(), item)
+		result := s.addSingleUser(ctx, item)
 		if result.OK {
+			if item.Type == "vless" {
+				changes.Grant(item.Username, item.Tag, item.UUID)
+			}
 			s.provider.AddUserToInboundHash(item.Tag, req.HashData.VlessUUID)
 		}
 		results = append(results, result)
 	}
 
-	write(w, http.StatusOK, envelope[genericResponse]{Response: aggregateResults(results)})
+	return aggregateResults(results)
 }
 
 func (s *Service) HandleRemoveUser(w http.ResponseWriter, r *http.Request, write writeJSONFn) {
@@ -107,24 +128,29 @@ func (s *Service) HandleRemoveUser(w http.ResponseWriter, r *http.Request, write
 		writeError(write, w, "invalid JSON body")
 		return
 	}
+	write(w, http.StatusOK, s.syncUsers(func(changes *anytls.Changes) genericResponse {
+		changes.Touch(req.Username)
+		return s.removeUser(r.Context(), req)
+	}))
+}
 
+func (s *Service) removeUser(ctx context.Context, req removeUserRequest) genericResponse {
 	tags := s.provider.InboundTags()
 	if len(tags) == 0 {
-		write(w, http.StatusOK, envelope[genericResponse]{Response: genericResponse{Success: true, Error: nil}})
-		return
+		return genericResponse{Success: true}
 	}
 
-	userIPs := collectUserIPs(r.Context(), s.provider, req.Username)
+	userIPs := collectUserIPs(ctx, s.provider, req.Username)
 	results := make([]xtls.HandlerResult, 0, len(tags))
 	for _, tag := range tags {
-		result := s.provider.HandlerRemoveUser(r.Context(), tag, req.Username)
+		result := s.provider.HandlerRemoveUser(ctx, tag, req.Username)
 		results = append(results, result)
 		if result.OK {
 			s.provider.RemoveUserFromInboundHash(tag, req.HashData.VlessUUID)
 		}
 	}
 	s.dropIPs(userIPs)
-	write(w, http.StatusOK, envelope[genericResponse]{Response: aggregateResults(results)})
+	return aggregateResults(results)
 }
 
 func (s *Service) HandleAddUsers(w http.ResponseWriter, r *http.Request, write writeJSONFn) {
@@ -134,19 +160,25 @@ func (s *Service) HandleAddUsers(w http.ResponseWriter, r *http.Request, write w
 		writeError(write, w, "invalid JSON body")
 		return
 	}
+	write(w, http.StatusOK, s.syncUsers(func(changes *anytls.Changes) genericResponse {
+		return s.addUsers(r.Context(), req, changes)
+	}))
+}
 
+func (s *Service) addUsers(ctx context.Context, req addUsersRequest, changes *anytls.Changes) genericResponse {
 	for _, tag := range req.AffectedInboundTags {
 		s.provider.AddInboundTag(tag)
 	}
 
 	results := make([]xtls.HandlerResult, 0)
 	for _, user := range req.Users {
+		changes.Touch(user.UserData.UserID)
 		for _, inbound := range user.InboundData {
 			s.provider.AddInboundTag(inbound.Tag)
 		}
 		removalFailed := false
 		for _, tag := range s.provider.InboundTags() {
-			result := s.provider.HandlerRemoveUser(r.Context(), tag, user.UserData.UserID)
+			result := s.provider.HandlerRemoveUser(ctx, tag, user.UserData.UserID)
 			results = append(results, result)
 			if !result.OK {
 				removalFailed = true
@@ -159,15 +191,18 @@ func (s *Service) HandleAddUsers(w http.ResponseWriter, r *http.Request, write w
 			continue
 		}
 		for _, inbound := range user.InboundData {
-			result := s.addBatchUser(r.Context(), inbound, user.UserData)
+			result := s.addBatchUser(ctx, inbound, user.UserData)
 			if result.OK {
+				if inbound.Type == "vless" {
+					changes.Grant(user.UserData.UserID, inbound.Tag, user.UserData.VlessUUID)
+				}
 				s.provider.AddUserToInboundHash(inbound.Tag, user.UserData.VlessUUID)
 			}
 			results = append(results, result)
 		}
 	}
 
-	write(w, http.StatusOK, envelope[genericResponse]{Response: aggregateResults(results)})
+	return aggregateResults(results)
 }
 
 func (s *Service) HandleRemoveUsers(w http.ResponseWriter, r *http.Request, write writeJSONFn) {
@@ -177,19 +212,26 @@ func (s *Service) HandleRemoveUsers(w http.ResponseWriter, r *http.Request, writ
 		writeError(write, w, "invalid JSON body")
 		return
 	}
+	write(w, http.StatusOK, s.syncUsers(func(changes *anytls.Changes) genericResponse {
+		return s.removeUsers(r.Context(), req, changes)
+	}))
+}
 
+func (s *Service) removeUsers(ctx context.Context, req removeUsersRequest, changes *anytls.Changes) genericResponse {
+	for _, user := range req.Users {
+		changes.Touch(user.UserID)
+	}
 	tags := s.provider.InboundTags()
 	if len(tags) == 0 {
-		write(w, http.StatusOK, envelope[genericResponse]{Response: genericResponse{Success: true, Error: nil}})
-		return
+		return genericResponse{Success: true}
 	}
 
 	results := make([]xtls.HandlerResult, 0, len(req.Users)*len(tags))
 	for _, user := range req.Users {
-		userIPs := collectUserIPs(r.Context(), s.provider, user.UserID)
+		userIPs := collectUserIPs(ctx, s.provider, user.UserID)
 		userTags := s.provider.InboundTags()
 		for _, tag := range userTags {
-			result := s.provider.HandlerRemoveUser(r.Context(), tag, user.UserID)
+			result := s.provider.HandlerRemoveUser(ctx, tag, user.UserID)
 			results = append(results, result)
 			if result.OK {
 				s.provider.RemoveUserFromInboundHash(tag, user.HashUUID)
@@ -198,7 +240,7 @@ func (s *Service) HandleRemoveUsers(w http.ResponseWriter, r *http.Request, writ
 		s.dropIPs(userIPs)
 	}
 
-	write(w, http.StatusOK, envelope[genericResponse]{Response: aggregateResults(results)})
+	return aggregateResults(results)
 }
 
 func (s *Service) HandleGetInboundUsersCount(w http.ResponseWriter, r *http.Request, write writeJSONFn) {

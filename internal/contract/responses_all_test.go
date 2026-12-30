@@ -437,7 +437,7 @@ func testGetUsersIPListResponseShape(t *testing.T) {
 }
 
 func handlerService() *nodehandler.Service {
-	return nodehandler.NewService(stubHandlerProvider{}, connections.NewDropper(nil))
+	return nodehandler.NewService(stubHandlerProvider{}, connections.NewDropper(nil), nil)
 }
 
 func testRemoveUserResponseShape(t *testing.T) {

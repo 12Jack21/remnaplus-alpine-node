@@ -6,10 +6,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"syscall"
 	"time"
 
+	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/asn"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/auth"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/bodylimit"
@@ -92,6 +94,11 @@ func main() {
 		DisableHashCheck:   cfg.DisableHashedSetCheck,
 		LowMemory:          cfg.LowMemory,
 		WarpProbePort:      cfg.WarpProbePort,
+		Anytls: anytls.New(anytls.Options{
+			DataDir:     cfg.DataDir,
+			ControlPath: filepath.Join(filepath.Dir(cfg.InternalSocketPath), "anytls.sock"),
+			LowMemory:   cfg.LowMemory,
+		}),
 	})
 	if err != nil {
 		logging.Fatal("initialize Xray manager: %v", err)

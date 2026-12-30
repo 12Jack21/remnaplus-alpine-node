@@ -2,6 +2,6 @@
 
 package netadmin
 
-func HasCapNetAdmin() bool {
-	return false
-}
+func HasCapNetAdmin() bool { return false }
+
+func CanChangeUser() bool { return false }

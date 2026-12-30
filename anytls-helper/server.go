@@ -58,7 +58,7 @@ type inbound struct {
 	proxied  bool
 	listener net.Listener
 	upstream atomic.Pointer[string]
-	cert     atomic.Pointer[certificate]
+	security atomic.Pointer[security]
 	users    atomic.Pointer[userTable]
 	decoy    *decoy
 	pending  chan struct{}
@@ -107,14 +107,14 @@ func (s *Server) Apply(state State) error {
 
 func (s *Server) applyInbound(in InboundState) error {
 	running := s.inbounds[in.Tag]
-	var cert *certificate
-	var certErr error
-	if running == nil || running.cert.Load().fingerprint != in.TLS.fingerprint() {
-		cert, certErr = in.TLS.load()
+	var next *security
+	var securityErr error
+	if running == nil || running.security.Load().fingerprint != in.fingerprint() {
+		next, securityErr = in.security()
 	}
 	if running == nil {
-		if certErr != nil {
-			return certErr
+		if securityErr != nil {
+			return securityErr
 		}
 		listener, err := net.Listen("tcp", in.address())
 		if err != nil {
@@ -128,13 +128,13 @@ func (s *Server) applyInbound(in InboundState) error {
 		s.inbounds[in.Tag] = running
 		defer func() { go running.accept() }()
 	}
-	if cert != nil {
-		running.cert.Store(cert)
+	if next != nil {
+		running.security.Store(next)
 	}
 	running.upstream.Store(&in.Upstream)
 	running.decoy.setPage(in.Decoy)
 	running.setUsers(buildUserTable(in.Users))
-	return certErr
+	return securityErr
 }
 
 // setUsers swaps the table and closes only sessions whose user or password is gone.
@@ -218,23 +218,38 @@ func (in *inbound) serve(raw net.Conn) {
 		}
 		source, conn = reported, &bufferedConn{Conn: raw, r: r}
 	}
-	// Like nginx, answer a visitor who speaks no TLS in plain HTTP.
-	first := make([]byte, 4<<10)
-	n, _ := conn.Read(first)
-	if first = first[:n]; n == 0 {
-		raw.Close()
-		return
-	}
-	if first[0] != 0x16 && first[0] < 0x80 {
-		answerPlain(conn, first)
-		raw.Close()
-		return
-	}
-	output := &recordWriter{Conn: &startedConn{Conn: conn, start: first}}
-	tlsConn := tls.Server(output, in.cert.Load().config)
-	if err := tlsConn.HandshakeContext(context.Background()); err != nil {
-		raw.Close()
-		return
+	output := &recordWriter{Conn: conn}
+	var tlsConn net.Conn
+	security := in.security.Load()
+	if security.reality != nil {
+		if patience == loginTimeout {
+			raw.SetDeadline(time.Time{}) // The borrowed website decides how long a visitor may stay.
+		}
+		var err error
+		if tlsConn, err = acceptReality(output, raw, security.reality); err != nil {
+			raw.Close()
+			return
+		}
+	} else {
+		// Like nginx, answer a visitor who speaks no TLS in plain HTTP.
+		first := make([]byte, 4<<10)
+		n, _ := conn.Read(first)
+		if first = first[:n]; n == 0 {
+			raw.Close()
+			return
+		}
+		if first[0] != 0x16 && first[0] < 0x80 {
+			answerPlain(conn, first)
+			raw.Close()
+			return
+		}
+		output.Conn = &startedConn{Conn: conn, start: first}
+		own := tls.Server(output, security.tls)
+		if err := own.HandshakeContext(context.Background()); err != nil {
+			raw.Close()
+			return
+		}
+		tlsConn = own
 	}
 	r := bufio.NewReaderSize(tlsConn, 1<<10)
 	buffered := &bufferedConn{Conn: tlsConn, r: r}
@@ -245,6 +260,11 @@ func (in *inbound) serve(raw net.Conn) {
 		return
 	}
 	user, known := in.users.Load().accounts[hash]
+	if !known && security.reality != nil {
+		in.failures.Add(1) // It has our public key, so it is an app and not a visitor.
+		abort(tlsConn)
+		return
+	}
 	if !known {
 		if !http {
 			in.failures.Add(1)
@@ -463,7 +483,7 @@ type InboundStatus struct {
 func (s *Server) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	status := Status{Version: version, ConfigHash: s.configHash, Inbounds: []InboundStatus{}}
+	status := Status{Version: version + features, ConfigHash: s.configHash, Inbounds: []InboundStatus{}}
 	var problems []string
 	for tag, problem := range s.errors {
 		problems = append(problems, tag+": "+problem)
@@ -472,14 +492,18 @@ func (s *Server) Status() Status {
 		}
 	}
 	for tag, in := range s.inbounds {
-		table, expires := in.users.Load(), in.cert.Load().expiresAt.UTC()
+		table := in.users.Load()
+		var expires *time.Time
+		if at := in.security.Load().expiresAt.UTC(); !at.IsZero() {
+			expires = &at
+		}
 		in.mu.Lock()
 		sessions := len(in.sessions)
 		in.mu.Unlock()
 		status.Inbounds = append(status.Inbounds, InboundStatus{
 			Tag: tag, Listening: true, Users: len(table.accounts), DuplicatePasswords: table.duplicates, InvalidUsers: table.invalid,
 			Sessions: sessions, Streams: in.streams.Load(), RejectedLogins: in.failures.Load(),
-			CertificateExpiresAt: &expires,
+			CertificateExpiresAt: expires,
 		})
 	}
 	sort.Slice(status.Inbounds, func(i, j int) bool { return status.Inbounds[i].Tag < status.Inbounds[j].Tag })

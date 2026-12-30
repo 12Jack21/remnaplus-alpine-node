@@ -57,7 +57,7 @@ func New(cfg config.Config, payload secret.Payload, validator *auth.JWTValidator
 		statsService:      stats.NewService(manager, pluginService, stats.NewAccountingSnapshotService(manager, filepath.Join(cfg.DataDir, "accounting-snapshot.json"))),
 		auditLogService:   auditlog.NewServiceForLogDir(cfg.LogDir),
 		sniHealthService:  snihealth.NewService(manager, probeEngine.Probe, time.Now),
-		handlerService:    nodehandler.NewService(manager, dropper),
+		handlerService:    nodehandler.NewService(manager, dropper, manager.Anytls()),
 		pluginService:     pluginService,
 		forwardingService: forwarding.NewHTTPService(cfg.ForwardingConfigPath, cfg.ForwardingSocketPath),
 		visionService:     vision.NewService(manager),

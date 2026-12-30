@@ -8,9 +8,18 @@ import (
 	"strings"
 )
 
-const capNetAdminBit = 12
+const (
+	capSetgidBit   = 6
+	capSetuidBit   = 7
+	capNetAdminBit = 12
+)
 
-func HasCapNetAdmin() bool {
+func HasCapNetAdmin() bool { return hasCaps(capNetAdminBit) }
+
+// CanChangeUser reports whether a child process may give up root. The systemd unit does not allow it.
+func CanChangeUser() bool { return hasCaps(capSetuidBit, capSetgidBit) }
+
+func hasCaps(bits ...uint) bool {
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
 		return false
@@ -24,7 +33,12 @@ func HasCapNetAdmin() bool {
 		if err != nil {
 			return false
 		}
-		return caps&(1<<capNetAdminBit) != 0
+		for _, bit := range bits {
+			if caps&(1<<bit) == 0 {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

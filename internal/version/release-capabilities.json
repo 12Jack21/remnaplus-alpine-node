@@ -1,6 +1,7 @@
 {
   "contractVersion": "2.8.0",
   "capabilities": [
+    "anytls",
     "audit-log",
     "backtrace",
     "forwarding-telemetry",

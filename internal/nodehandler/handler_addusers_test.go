@@ -26,7 +26,7 @@ func TestHandleAddUsersSkipsHashOnHandlerFailure(t *testing.T) {
 	t.Parallel()
 
 	provider := &hashTrackingProvider{stubProvider: stubProvider{inboundTags: []string{"in-1"}}}
-	service := nodehandler.NewService(provider, connections.NewDropper(nil))
+	service := nodehandler.NewService(provider, connections.NewDropper(nil), nil)
 	body := `{
 		"affectedInboundTags":["in-1"],
 		"users":[{
@@ -61,7 +61,7 @@ func TestHandleAddUsersAddsHashOnHandlerSuccess(t *testing.T) {
 	t.Parallel()
 
 	provider := &successVlessProvider{stubProvider: stubProvider{inboundTags: []string{"in-1"}}}
-	service := nodehandler.NewService(provider, connections.NewDropper(nil))
+	service := nodehandler.NewService(provider, connections.NewDropper(nil), nil)
 	body := `{
 		"affectedInboundTags":["in-1"],
 		"users":[{

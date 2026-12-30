@@ -23,7 +23,11 @@ import (
 
 var version = "dev"
 
-const maxStateBytes = 32 << 20
+const (
+	// features follow the version, so the panel knows what this build can serve.
+	features      = "+reality"
+	maxStateBytes = 32 << 20
+)
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -34,18 +38,23 @@ func main() {
 	control := flag.String("control", "", "Unix socket for new states and the status")
 	upstreamUID := flag.Int("xray-uid", os.Geteuid(), "user id Xray runs as")
 	runAs := flag.String("run-as", "", "uid:gid to continue as after the ports are open")
+	withParent := flag.Bool("with-parent", false, "end when the process that started this one is gone")
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
 	if *showVersion {
-		fmt.Println(version)
+		fmt.Println(version + features)
 		return
 	}
-	if err := run(*stateFile, *agentSocket, *agentPath, *control, *upstreamUID, *runAs); err != nil {
+	parent := 0
+	if *withParent {
+		parent = os.Getppid()
+	}
+	if err := run(*stateFile, *agentSocket, *agentPath, *control, *upstreamUID, *runAs, parent); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(stateFile, agentSocket, agentPath, control string, upstreamUID int, runAs string) error {
+func run(stateFile, agentSocket, agentPath, control string, upstreamUID int, runAs string, parent int) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -69,9 +78,29 @@ func run(stateFile, agentSocket, agentPath, control string, upstreamUID int, run
 	if err := dropRoot(runAs); err != nil {
 		return err
 	}
-	log.Printf("version %s is ready with %d inbounds", version, len(state.Inbounds))
+	log.Printf("version %s is ready with %d inbounds", version+features, len(state.Inbounds))
+	if parent != 0 {
+		return follow(ctx, parent)
+	}
 	<-ctx.Done()
 	return nil
+}
+
+// follow waits for the end of the parent. An agent that was killed cannot stop the helper, and its
+// successor needs the ports.
+func follow(ctx context.Context, parent int) error {
+	every := time.NewTicker(time.Second)
+	defer every.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-every.C:
+			if os.Getppid() != parent {
+				return errors.New("the node agent is gone")
+			}
+		}
+	}
 }
 
 func firstState(ctx context.Context, file, socket, path string) (State, error) {

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/system"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/tcpstats"
 	nodeversion "github.com/12Jack21/remnaplus-alpine-node/internal/version"
@@ -82,7 +83,9 @@ type systemStatsResponse struct {
 	Release *string `json:"release,omitempty"`
 	// Kernel splice choice Xray runs with; omitted when the provider cannot report it.
 	SpliceEnabled *bool `json:"spliceEnabled,omitempty"`
-	System        struct {
+	// Omitted on a node without the AnyTLS helper.
+	Anytls *anytls.Status `json:"anytls,omitempty"`
+	System struct {
 		Info           system.Info              `json:"info"`
 		ListeningPorts []tcpstats.ListeningPort `json:"listeningPorts"`
 		Stats          system.Stats             `json:"stats"`
@@ -106,6 +109,9 @@ func (s *Service) HandleGetSystemStats(w http.ResponseWriter, write writeJSONFn)
 	if reporter, ok := s.provider.(interface{ SpliceEnabled() bool }); ok {
 		splice := reporter.SpliceEnabled()
 		resp.SpliceEnabled = &splice
+	}
+	if reporter, ok := s.provider.(interface{ AnytlsStatus() *anytls.Status }); ok {
+		resp.Anytls = reporter.AnytlsStatus()
 	}
 	if s.reportsCounter != nil {
 		resp.Plugins.TorrentBlocker.ReportsCount = s.reportsCounter.ReportsCount()

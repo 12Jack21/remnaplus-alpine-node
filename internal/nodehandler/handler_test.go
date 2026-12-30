@@ -76,7 +76,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func TestHandleAddUsersReportsAddFailure(t *testing.T) {
 	t.Parallel()
 
-	service := nodehandler.NewService(&stubProvider{}, connections.NewDropper(nil))
+	service := nodehandler.NewService(&stubProvider{}, connections.NewDropper(nil), nil)
 	body := `{
 		"affectedInboundTags":["in-1"],
 		"users":[{
@@ -114,7 +114,7 @@ func TestHandleAddUserReportsPartialRemovalFailure(t *testing.T) {
 			stubProvider: stubProvider{inboundTags: []string{"revoked"}},
 		},
 	}
-	service := nodehandler.NewService(provider, connections.NewDropper(nil))
+	service := nodehandler.NewService(provider, connections.NewDropper(nil), nil)
 	body := `{
 		"data":[{"type":"vless","tag":"retained","username":"42","uuid":"new-uuid","flow":""}],
 		"hashData":{"vlessUuid":"new-uuid","prevVlessUuid":"old-uuid"}
@@ -149,7 +149,7 @@ func TestHandleAddUsersReportsPartialRemovalFailure(t *testing.T) {
 			stubProvider: stubProvider{inboundTags: []string{"revoked"}},
 		},
 	}
-	service := nodehandler.NewService(provider, connections.NewDropper(nil))
+	service := nodehandler.NewService(provider, connections.NewDropper(nil), nil)
 	body := `{
 		"affectedInboundTags":["retained"],
 		"users":[{
@@ -213,7 +213,7 @@ func (failingInboundProvider) HandlerGetInboundUsersCount(context.Context, strin
 func TestHandleGetInboundUsersCountGRPCFailure(t *testing.T) {
 	t.Parallel()
 
-	service := nodehandler.NewService(failingInboundProvider{}, connections.NewDropper(nil))
+	service := nodehandler.NewService(failingInboundProvider{}, connections.NewDropper(nil), nil)
 	body := `{"tag":"in-1"}`
 	req := httptest.NewRequest(http.MethodPost, "/node/handler/get-inbound-users-count", strings.NewReader(body))
 	rec := httptest.NewRecorder()
@@ -235,7 +235,7 @@ func TestHandleGetInboundUsersCountGRPCFailure(t *testing.T) {
 func TestHandleAddUserReportsFailureWhenAllFail(t *testing.T) {
 	t.Parallel()
 
-	service := nodehandler.NewService(&stubProvider{}, connections.NewDropper(nil))
+	service := nodehandler.NewService(&stubProvider{}, connections.NewDropper(nil), nil)
 	body := `{
 		"data":[{"type":"vless","tag":"in-1","username":"u1","uuid":"x","flow":""}],
 		"hashData":{"vlessUuid":"uuid-1"}

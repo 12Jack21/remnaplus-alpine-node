@@ -62,16 +62,30 @@ archive_dir() {
   )
 }
 
+# The helper's version is a hash of its source, as in node/Dockerfile.
+helper_root="$repo_root/anytls-helper"
+helper_version="$(cd "$helper_root" && LC_ALL=C ls -1 go.mod go.sum *.go | sed '/_test\.go$/d' | xargs sha256sum | sha256sum | cut -c1-12)"
+
 for arch in amd64 arm64; do
   stage="$work_dir/binary-$arch"
   mkdir -p "$stage"
+  helper="$work_dir/anytls-helper-$arch"
+  (
+    cd "$helper_root"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+      go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -X main.version=${helper_version}" -o "$helper" .
+  )
+  # The overlay embeds the helper without a build product in the source tree.
+  printf '{"Replace":{"%s":"%s"}}\n' \
+    "$repo_root/internal/anytls/embedded/anytls-helper" "$helper" > "$work_dir/overlay-$arch.json"
   (
     cd "$repo_root"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-      go build -buildvcs=false -trimpath \
+      go build -overlay "$work_dir/overlay-$arch.json" -buildvcs=false -trimpath \
         -ldflags="-s -w -X github.com/12Jack21/remnaplus-alpine-node/internal/version.Version=${version_value} -X github.com/12Jack21/remnaplus-alpine-node/internal/version.ContractVersion=${contract_version}" \
         -o "$stage/remnanode-lite" ./cmd/remnanode-lite
   )
+  grep -aq "$helper_version" "$stage/remnanode-lite" || die "the AnyTLS helper is not in the $arch binary"
   printf '%s\n\n%s\n' \
     "remnanode-lite ${tag} linux/${arch}" \
     'Extract and install to /usr/local/bin/remnanode-lite' > "$stage/README.txt"

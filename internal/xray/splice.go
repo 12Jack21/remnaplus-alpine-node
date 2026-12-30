@@ -31,10 +31,10 @@ func (m *Manager) SpliceEnabled() bool {
 	return m.spliceEnabled
 }
 
-// Start applies the dashboard configuration. When a running Xray fails to come back with
-// another splice choice, it is restarted with the previous one; the response reports the
+// startCore applies the dashboard configuration to Xray. When a running Xray fails to come back
+// with another splice choice, it is restarted with the previous one; the response reports the
 // choice actually in use.
-func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
+func (m *Manager) startCore(ctx context.Context, req StartRequest) StartResponse {
 	m.mu.RLock()
 	previous := m.spliceEnabled
 	wasOnline := m.xrayOnline

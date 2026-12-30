@@ -17,10 +17,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/system"
 	"github.com/12Jack21/remnaplus-alpine-node/internal/unixconfig"
 	nodeversion "github.com/12Jack21/remnaplus-alpine-node/internal/version"
 )
+
+const startBusy = "Request already in progress"
 
 type Options struct {
 	XrayBin            string
@@ -32,6 +35,8 @@ type Options struct {
 	DisableHashCheck   bool
 	LowMemory          bool
 	WarpProbePort      int
+	// Nil on a node without the AnyTLS helper.
+	Anytls *anytls.Service
 }
 
 type TorrentBlockerConfigProvider interface {
@@ -58,6 +63,7 @@ type Manager struct {
 	torrentBlocker   TorrentBlockerConfigProvider
 	coreLoader       *coreLoader
 	geodataLoader    *geodataLoader
+	anytls           *anytls.Service
 
 	xrayVersion      *string
 	xrayOnline       bool
@@ -102,6 +108,8 @@ type StartInternals struct {
 	Hashes       ConfigHash `json:"hashes"`
 	// Kernel splice choice; nil keeps the current one (older dashboards omit it).
 	SpliceEnabled *bool `json:"spliceEnabled,omitempty"`
+	// Listeners of the AnyTLS helper. Their users are the clients of the VLESS inbounds in XrayConfig.
+	Anytls *anytls.Config `json:"anytls,omitempty"`
 }
 
 type ConfigHash struct {
@@ -132,6 +140,12 @@ type NodeInformation struct {
 	Release *string `json:"release,omitempty"`
 	// Splice choice Xray runs with; lets the panel confirm a switch.
 	SpliceEnabled bool `json:"spliceEnabled"`
+	// Omitted on a node without the AnyTLS helper.
+	Anytls *AnytlsInformation `json:"anytls,omitempty"`
+}
+
+type AnytlsInformation struct {
+	Version string `json:"version"`
 }
 
 type StopResponse struct {
@@ -165,6 +179,7 @@ func NewManager(opts Options) (*Manager, error) {
 		spliceEnabled:    inheritedSplice(),
 		coreLoader:       newCoreLoader(opts.XrayBin, opts.DataDir),
 		geodataLoader:    newGeodataLoader(opts.GeoDir),
+		anytls:           opts.Anytls,
 	}
 	manager.refreshVersion()
 	return manager, nil
@@ -218,7 +233,7 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response Sta
 	m.mu.Lock()
 	if m.startProcessing {
 		m.mu.Unlock()
-		message := "Request already in progress"
+		message := startBusy
 		log.Printf("xray/start rejected: %s", message)
 		return m.startResponse(false, &message), spliceChanged
 	}
@@ -231,7 +246,7 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response Sta
 	}()
 
 	if !m.lifecycleMu.TryLock() {
-		message := "Request already in progress"
+		message := startBusy
 		return m.startResponse(false, &message), spliceChanged
 	}
 	defer m.lifecycleMu.Unlock()
@@ -410,7 +425,12 @@ func (m *Manager) flushPersistedStart() {
 // Stop stops rw-core. When clearPersist is true (Panel /node/xray/stop), persisted
 // boot config is removed so the node stays disabled after reboot. Process shutdown
 // must pass clearPersist=false so RestoreOnBoot can recover rw-core on next start.
-func (m *Manager) Stop(clearPersist bool) StopResponse {
+func (m *Manager) Stop(clearPersist bool) (response StopResponse) {
+	m.anytls.Stop(func() { response = m.stopCore(clearPersist) })
+	return response
+}
+
+func (m *Manager) stopCore(clearPersist bool) StopResponse {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	if !clearPersist {
@@ -820,6 +840,7 @@ func (m *Manager) startResponse(isStarted bool, message *string) StartResponse {
 			AvailableXrayVersions: m.coreLoader.availableCoreVersions(),
 			Release:               nodeversion.ReleaseTag(),
 			SpliceEnabled:         splice,
+			Anytls:                anytlsInformation(m.anytls.Version()),
 		},
 		System: system.GetSnapshot(),
 	}
