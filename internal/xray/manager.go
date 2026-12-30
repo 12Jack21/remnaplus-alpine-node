@@ -556,6 +556,76 @@ func (m *Manager) CurrentConfig() map[string]any {
 	return cloneMap(m.currentConfig)
 }
 
+// Probe inputs follow the latest applied config, even when the running
+// snapshot differs after a skipped restart or a failed start.
+type WarpProbeOutbound struct {
+	Tag, Protocol, Endpoint string
+}
+
+func (m *Manager) WarpProbeOutbound() WarpProbeOutbound {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	for _, raw := range arrayFrom(m.currentConfig["outbounds"]) {
+		outbound, _ := raw.(map[string]any)
+		tag, _ := outbound["tag"].(string)
+		if tag != "WARP" {
+			continue
+		}
+		protocol, _ := outbound["protocol"].(string)
+		result := WarpProbeOutbound{Tag: tag, Protocol: protocol}
+		settings, _ := outbound["settings"].(map[string]any)
+		if peers := arrayFrom(settings["peers"]); len(peers) > 0 {
+			peer, _ := peers[0].(map[string]any)
+			result.Endpoint, _ = peer["endpoint"].(string)
+		}
+		return result
+	}
+	return WarpProbeOutbound{}
+}
+
+type RealityProbeInbound struct {
+	Tag, Dest   string
+	ServerNames []string
+}
+
+// ActiveRealityInbounds reads tags and config atomically. Copy only probe
+// inputs so normalization and network calls never hold the manager lock.
+func (m *Manager) ActiveRealityInbounds() []RealityProbeInbound {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var result []RealityProbeInbound
+	for _, raw := range arrayFrom(m.currentConfig["inbounds"]) {
+		inbound, _ := raw.(map[string]any)
+		tag, _ := inbound["tag"].(string)
+		if _, active := m.inboundTags[tag]; !active {
+			continue
+		}
+		stream, _ := inbound["streamSettings"].(map[string]any)
+		reality, _ := stream["realitySettings"].(map[string]any)
+		dest, ok := reality["dest"].(string)
+		if !ok {
+			continue
+		}
+		var names []string
+		switch values := reality["serverNames"].(type) {
+		case []any:
+			for _, value := range values {
+				if name, ok := value.(string); ok {
+					names = append(names, name)
+				}
+			}
+		case []string:
+			names = append(names, values...)
+		}
+		if len(names) != 0 {
+			result = append(result, RealityProbeInbound{Tag: tag, Dest: dest, ServerNames: names})
+		}
+	}
+	return result
+}
+
 // CurrentConfigJSON returns the config exactly as served to rw-core,
 // serialized once per xray/start instead of on every get-config poll.
 // Callers must treat the returned slice as read-only.

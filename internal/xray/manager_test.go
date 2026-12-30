@@ -3,10 +3,16 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+
+	statscommand "github.com/xtls/xray-core/app/stats/command"
+	"google.golang.org/grpc"
 )
 
 func TestBuildCommandArgs(t *testing.T) {
@@ -209,5 +215,120 @@ func TestParseVersionLine(t *testing.T) {
 	t.Setenv("XRAY_CORE_VERSION", "v26.3.27")
 	if got := parseVersionLine("ignored"); got != "26.3.27" {
 		t.Fatalf("XRAY_CORE_VERSION override = %q, want 26.3.27", got)
+	}
+}
+
+func probeInbound(tag string) map[string]any {
+	return map[string]any{
+		"tag": tag,
+		"streamSettings": map[string]any{"realitySettings": map[string]any{
+			"dest": tag + ".example:443", "serverNames": []any{nil, tag + ".example", 42},
+			"privateKey": "synthetic",
+		}},
+	}
+}
+
+func TestProbeInputsFollowActiveTagsAndOwnNames(t *testing.T) {
+	m := &Manager{currentConfig: map[string]any{
+		"inbounds":  []any{nil, probeInbound("a"), probeInbound("b"), map[string]any{"tag": "plain"}},
+		"outbounds": []any{nil, map[string]any{"tag": "other"}, map[string]any{"tag": "WARP", "protocol": "invalid"}, testWarpOutbound(disabledWarpEndpoint)},
+	}}
+	if got := m.WarpProbeOutbound(); got != (WarpProbeOutbound{Tag: "WARP", Protocol: "invalid"}) {
+		t.Fatalf("first WARP outbound changed: %+v", got)
+	}
+	m.AddInboundTag("plain")
+	m.AddUserToInboundHash("b", "id")
+	got := m.ActiveRealityInbounds()
+	want := []RealityProbeInbound{{Tag: "b", Dest: "b.example:443", ServerNames: []string{"b.example"}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("active REALITY inbounds = %+v", got)
+	}
+	got[0].ServerNames[0] = "changed.example"
+	if !reflect.DeepEqual(m.ActiveRealityInbounds(), want) {
+		t.Fatal("probe mutated manager-owned server names")
+	}
+	m.RemoveUserFromInboundHash("b", "id")
+	if got := m.ActiveRealityInbounds(); len(got) != 0 {
+		t.Fatalf("inactive probe inputs = %+v", got)
+	}
+}
+
+func TestProbeInputsDuringProfileReplacement(t *testing.T) {
+	m := &Manager{}
+	replace := func(tag string) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.currentConfig = map[string]any{
+			"inbounds":  []any{probeInbound(tag)},
+			"outbounds": []any{testWarpOutbound(tag + ".example:2408")},
+		}
+		m.resetInboundTags([]string{tag})
+	}
+	replace("a")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 500; i++ {
+			replace("b")
+			replace("a")
+		}
+	}()
+	defer func() { <-done }()
+	for i := 0; i < 1_000; i++ {
+		in := m.ActiveRealityInbounds()
+		if len(in) != 1 || len(in[0].ServerNames) != 1 ||
+			in[0].Dest != in[0].Tag+".example:443" || in[0].ServerNames[0] != in[0].Tag+".example" {
+			t.Fatalf("mixed profile and active tags: %+v", in)
+		}
+		// The two checks are independent and may legitimately see different profiles.
+		out := m.WarpProbeOutbound()
+		if out.Tag != "WARP" || out.Protocol != "wireguard" || (out.Endpoint != "a.example:2408" && out.Endpoint != "b.example:2408") {
+			t.Fatalf("incomplete WARP input: %+v", out)
+		}
+	}
+}
+
+type diagnosticStatsServer struct {
+	statscommand.UnimplementedStatsServiceServer
+}
+
+func (diagnosticStatsServer) GetSysStats(context.Context, *statscommand.SysStatsRequest) (*statscommand.SysStatsResponse, error) {
+	return &statscommand.SysStatsResponse{}, nil
+}
+
+func TestProbeInputsAfterSameHashApply(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Xray's abstract Unix socket requires Linux")
+	}
+	dir := t.TempDir()
+	m, err := NewManager(Options{XrayBin: filepath.Join(dir, "missing-core"), GeoDir: dir, LogDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", "@"+m.xtlsSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	statscommand.RegisterStatsServiceServer(server, diagnosticStatsServer{})
+	go server.Serve(listener)
+	defer server.Stop()
+
+	// Simulate the core that read the earlier config. A restart would fail.
+	hashes := ConfigHash{EmptyConfig: "same", Inbounds: []InboundHash{{Tag: "a", Hash: NewHashedSet().Hash64String()}}}
+	m.currentConfig = map[string]any{"inbounds": []any{map[string]any{"tag": "a"}}}
+	m.extractUsersFromConfigLocked(hashes, m.currentConfig)
+	m.runningConfigJSON = string(marshalConfigJSON(m.currentConfig))
+	running := m.runningConfigJSON
+	m.xrayOnline = true
+	response := m.Start(context.Background(), StartRequest{
+		Internals:  StartInternals{Hashes: hashes},
+		XrayConfig: map[string]any{"inbounds": []any{probeInbound("a")}, "outbounds": []any{testWarpOutbound(disabledWarpEndpoint)}},
+	})
+	if !response.IsStarted || m.runningConfigJSON != running {
+		t.Fatal("same-hash apply changed the running snapshot or restarted the core")
+	}
+	if got := m.ActiveRealityInbounds(); len(got) != 1 || got[0].Dest != "a.example:443" || m.WarpProbeOutbound().Endpoint != disabledWarpEndpoint {
+		t.Fatal("probes did not use the newly applied current config")
 	}
 }

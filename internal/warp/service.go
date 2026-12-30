@@ -41,34 +41,18 @@ func NewService(manager *xray.Manager, port int) *Service {
 func (s *Service) Check(ctx context.Context) Response {
 	checkedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	result := Response{CheckedAt: checkedAt, Target: targetURL, State: "unusable"}
-	config := s.manager.CurrentConfig()
-	outbounds, _ := config["outbounds"].([]any)
-	var warp map[string]any
-	for _, item := range outbounds {
-		candidate, ok := item.(map[string]any)
-		if ok && candidate["tag"] == "WARP" {
-			warp = candidate
-			break
-		}
-	}
-	if warp == nil {
+	warp := s.manager.WarpProbeOutbound()
+	if warp.Tag == "" {
 		result.State = "not-configured"
 		result.Reason = stringPtr("warp-outbound-missing")
 		return result
 	}
-	if warp["protocol"] != "wireguard" {
+	if warp.Protocol != "wireguard" {
 		result.State = "unsupported"
 		result.Reason = stringPtr("warp-outbound-invalid")
 		return result
 	}
-	settings, _ := warp["settings"].(map[string]any)
-	peers, _ := settings["peers"].([]any)
-	var endpoint string
-	if len(peers) > 0 {
-		peer, _ := peers[0].(map[string]any)
-		endpoint, _ = peer["endpoint"].(string)
-	}
-	if endpoint == "warp-is-disabled-on-this-remnanode.invalid:9" {
+	if warp.Endpoint == "warp-is-disabled-on-this-remnanode.invalid:9" {
 		result.State = "disabled"
 		result.ObservedWARP = stringPtr("off")
 		result.Reason = stringPtr("warp-disabled")

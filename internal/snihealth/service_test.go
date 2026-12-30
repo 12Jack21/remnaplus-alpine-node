@@ -2,25 +2,66 @@ package snihealth
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/12Jack21/remnaplus-alpine-node/internal/xray"
 )
 
 type fakeConfigProvider struct {
-	config map[string]any
-	tags   []string
+	inbounds []xray.RealityProbeInbound
 }
 
-func (f *fakeConfigProvider) CurrentConfig() map[string]any { return f.config }
-func (f *fakeConfigProvider) InboundTags() []string         { return f.tags }
+func (f *fakeConfigProvider) ActiveRealityInbounds() []xray.RealityProbeInbound { return f.inbounds }
+
+func TestRunActiveCurrentConfigAcrossFailedStartTagChangesAndStop(t *testing.T) {
+	dir := t.TempDir()
+	m, err := xray.NewManager(xray.Options{XrayBin: filepath.Join(dir, "missing-core"), LogDir: dir, GeoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	config := map[string]any{"inbounds": []any{
+		map[string]any{"tag": "a", "streamSettings": map[string]any{"realitySettings": map[string]any{
+			"dest": "BÜCHER.example.:8443", "serverNames": []any{1, " bücher.example, XN--BCHER-KVA.example. ", "*.invalid"},
+		}}},
+		map[string]any{"tag": "bad", "streamSettings": map[string]any{"realitySettings": map[string]any{
+			"dest": "https://invalid", "serverNames": []any{"invalid.example"},
+		}}},
+	}}
+	if m.Start(ctx, xray.StartRequest{
+		XrayConfig: config,
+		Internals:  xray.StartInternals{Hashes: xray.ConfigHash{Inbounds: []xray.InboundHash{{Tag: "bad"}}}},
+	}).IsStarted {
+		t.Fatal("missing core unexpectedly started")
+	}
+	service := NewService(m, func(_ context.Context, target Target) Result {
+		// Writes must be possible from a probe. The manager lock ends before I/O.
+		m.AddInboundTag("other")
+		return Result{SNI: target.SNI, InboundTag: target.InboundTag, Dest: target.Dest}
+	}, nil)
+	if got := service.RunActive(ctx); len(got) != 0 {
+		t.Fatalf("unexpected inactive or invalid targets: %+v", got)
+	}
+	m.AddInboundTag("a")
+	got := service.RunActive(ctx)
+	if len(got) != 2 || got[0].SNI != "xn--bcher-kva.example" || got[1].SNI != "*.invalid" ||
+		got[0].Dest != "BÜCHER.example.:8443" || got[0].InboundTag == nil || *got[0].InboundTag != "a" {
+		t.Fatalf("active target order, normalization or deduplication changed: %+v", got)
+	}
+	m.Stop(true)
+	if got := service.RunActive(ctx); len(got) != 0 || len(service.Results()) != 0 {
+		t.Fatal("stopped core retained probe targets")
+	}
+}
 
 func TestServiceCachesOnlyActiveSnapshots(t *testing.T) {
 	t.Parallel()
 
 	provider := &fakeConfigProvider{
-		config: realityConfig("A", "a.example.com"),
-		tags:   []string{"A"},
+		inbounds: []xray.RealityProbeInbound{{Tag: "A", Dest: "a.example.com:443", ServerNames: []string{"a.example.com"}}},
 	}
 	probed := make([]Target, 0)
 	service := NewService(provider, func(_ context.Context, target Target) Result {
@@ -44,7 +85,7 @@ func TestServiceCachesOnlyActiveSnapshots(t *testing.T) {
 		t.Fatal("candidate probe changed active cache")
 	}
 
-	provider.tags = nil
+	provider.inbounds = nil
 	if results := service.RunActive(context.Background()); len(results) != 0 || len(service.Results()) != 0 {
 		t.Fatalf("empty active results were not published: %+v / %+v", results, service.Results())
 	}
@@ -78,13 +119,4 @@ func TestServiceRejectsInvalidCandidatesAndAggregates(t *testing.T) {
 	if response.AggregateVerdict != VerdictWarning || response.Counts.Usable != 1 || response.Counts.Warning != 1 || response.UnhealthyCount != 1 {
 		t.Fatalf("response = %+v", response)
 	}
-}
-
-func realityConfig(tag, serverName string) map[string]any {
-	return map[string]any{"inbounds": []any{map[string]any{
-		"tag": tag,
-		"streamSettings": map[string]any{"realitySettings": map[string]any{
-			"dest": serverName + ":443", "serverNames": []any{serverName},
-		}},
-	}}}
 }
