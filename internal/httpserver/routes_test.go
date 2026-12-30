@@ -258,15 +258,9 @@ func TestHandleNodeRoutesSNIHealthAPIs(t *testing.T) {
 
 type routeSNIProvider struct{}
 
-func (*routeSNIProvider) CurrentConfig() map[string]any {
-	return map[string]any{"inbounds": []any{map[string]any{
-		"tag": "main", "streamSettings": map[string]any{"realitySettings": map[string]any{
-			"dest": "example.com:443", "serverNames": []any{"example.com"},
-		}},
-	}}}
+func (*routeSNIProvider) ActiveRealityInbounds() []xray.RealityProbeInbound {
+	return []xray.RealityProbeInbound{{Tag: "main", Dest: "example.com:443", ServerNames: []string{"example.com"}}}
 }
-
-func (*routeSNIProvider) InboundTags() []string { return []string{"main"} }
 
 func TestHandleNodeRoutesBacktraceRunRejectsUnsafeTargets(t *testing.T) {
 	t.Parallel()

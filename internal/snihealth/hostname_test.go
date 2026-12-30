@@ -3,6 +3,8 @@ package snihealth
 import (
 	"reflect"
 	"testing"
+
+	"github.com/12Jack21/remnaplus-alpine-node/internal/xray"
 )
 
 func TestNormalizeHostnameAndParseDestination(t *testing.T) {
@@ -42,22 +44,13 @@ func TestNormalizeHostnameAndParseDestination(t *testing.T) {
 	}
 }
 
-func TestExtractRealityTargetsUsesOnlyActiveTagsAndDeduplicates(t *testing.T) {
+func TestExtractRealityTargetsDeduplicatesActiveInbounds(t *testing.T) {
 	t.Parallel()
 
-	config := map[string]any{"inbounds": []any{
-		map[string]any{"tag": "reality-main", "streamSettings": map[string]any{"realitySettings": map[string]any{
-			"dest": "Example.COM.:8443", "serverNames": []any{" example.com,EXAMPLE.com. "},
-		}}},
-		map[string]any{"tag": "reality-mismatch", "streamSettings": map[string]any{"realitySettings": map[string]any{
-			"dest": "destination.example:443", "serverNames": []any{"sni.example"},
-		}}},
-		map[string]any{"tag": "inactive", "streamSettings": map[string]any{"realitySettings": map[string]any{
-			"dest": "inactive.example:443", "serverNames": []any{"inactive.example"},
-		}}},
-	}}
-
-	targets := ExtractRealityTargets(config, []string{"reality-main", "reality-mismatch"})
+	targets := ExtractRealityTargets([]xray.RealityProbeInbound{
+		{Tag: "reality-main", Dest: "Example.COM.:8443", ServerNames: []string{" example.com,EXAMPLE.com. "}},
+		{Tag: "reality-mismatch", Dest: "destination.example:443", ServerNames: []string{"sni.example"}},
+	})
 	if len(targets) != 2 {
 		t.Fatalf("targets = %+v", targets)
 	}

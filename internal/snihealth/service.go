@@ -6,11 +6,12 @@ import (
 	"regexp"
 	"sync"
 	"time"
+
+	"github.com/12Jack21/remnaplus-alpine-node/internal/xray"
 )
 
 type ConfigProvider interface {
-	CurrentConfig() map[string]any
-	InboundTags() []string
+	ActiveRealityInbounds() []xray.RealityProbeInbound
 }
 
 type ProbeFunc func(context.Context, Target) Result
@@ -32,7 +33,7 @@ func NewService(provider ConfigProvider, probe ProbeFunc, now func() time.Time) 
 }
 
 func (s *Service) RunActive(ctx context.Context) []Result {
-	targets := ExtractRealityTargets(s.provider.CurrentConfig(), s.provider.InboundTags())
+	targets := ExtractRealityTargets(s.provider.ActiveRealityInbounds())
 	results := s.probeTargets(ctx, targets)
 	s.mu.Lock()
 	s.results = cloneResults(results)

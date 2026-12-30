@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/12Jack21/remnaplus-alpine-node/internal/xray"
 	"golang.org/x/net/idna"
 )
 
@@ -85,25 +86,9 @@ func ParseDestination(value string) (Destination, bool) {
 	return Destination{Host: host, Port: port, Dest: net.JoinHostPort(host, strconv.Itoa(port))}, true
 }
 
-func splitServerNames(value any) []string {
-	var raw []any
-	switch values := value.(type) {
-	case []any:
-		raw = values
-	case []string:
-		raw = make([]any, len(values))
-		for index, item := range values {
-			raw[index] = item
-		}
-	default:
-		return nil
-	}
+func splitServerNames(raw []string) []string {
 	result := make([]string, 0, len(raw))
-	for _, item := range raw {
-		text, ok := item.(string)
-		if !ok {
-			continue
-		}
+	for _, text := range raw {
 		for _, part := range strings.Split(text, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
@@ -118,47 +103,17 @@ func splitServerNames(value any) []string {
 	return result
 }
 
-func ExtractRealityTargets(config map[string]any, activeInboundTags []string) []Target {
-	active := make(map[string]struct{}, len(activeInboundTags))
-	for _, tag := range activeInboundTags {
-		active[tag] = struct{}{}
-	}
-	inbounds, ok := config["inbounds"].([]any)
-	if !ok {
-		return []Target{}
-	}
+func ExtractRealityTargets(inbounds []xray.RealityProbeInbound) []Target {
 	identities := make(map[string]struct{})
 	result := make([]Target, 0)
-	for _, rawInbound := range inbounds {
-		inbound, ok := rawInbound.(map[string]any)
-		if !ok {
-			continue
-		}
-		tag, ok := inbound["tag"].(string)
-		if !ok {
-			continue
-		}
-		if _, ok := active[tag]; !ok {
-			continue
-		}
-		stream, ok := inbound["streamSettings"].(map[string]any)
-		if !ok {
-			continue
-		}
-		reality, ok := stream["realitySettings"].(map[string]any)
-		if !ok {
-			continue
-		}
-		rawDest, ok := reality["dest"].(string)
-		if !ok {
-			continue
-		}
-		dest, ok := ParseDestination(rawDest)
+	for _, inbound := range inbounds {
+		tag := inbound.Tag
+		dest, ok := ParseDestination(inbound.Dest)
 		if !ok {
 			continue
 		}
 		normalizedHost, _ := NormalizeHostname(dest.Host)
-		for _, rawSNI := range splitServerNames(reality["serverNames"]) {
+		for _, rawSNI := range splitServerNames(inbound.ServerNames) {
 			normalizedSNI, _ := NormalizeHostname(rawSNI)
 			identitySNI := normalizedSNI
 			if identitySNI == "" {
