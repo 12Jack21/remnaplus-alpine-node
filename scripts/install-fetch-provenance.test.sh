@@ -54,7 +54,9 @@ grep -q 'verified local bundle executed: --help' "$tmp/safe.out"
 
 mkdir -p "$tmp/unsafe/sub"
 touch "$tmp/unsafe/outside"
-tar -C "$tmp/unsafe/sub" -czf "$tmp/unsafe.tar.gz" ../outside
+# Preserve the traversal component when GNU tar creates the test archive.
+tar -C "$tmp/unsafe/sub" -P -czf "$tmp/unsafe.tar.gz" ../outside
+tar -tzf "$tmp/unsafe.tar.gz" 2>/dev/null | grep -Fxq '../outside'
 unsafe_sha="$(sha256sum "$tmp/unsafe.tar.gz" | awk '{print $1}')"
 if run_launcher "$tmp/unsafe.tar.gz" "$unsafe_sha" >"$tmp/unsafe.out" 2>&1; then
   echo "standalone launcher accepted an archive traversal entry" >&2
