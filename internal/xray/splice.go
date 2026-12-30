@@ -34,13 +34,13 @@ func (m *Manager) SpliceEnabled() bool {
 // startCore applies the dashboard configuration to Xray. When a running Xray fails to come back
 // with another splice choice, it is restarted with the previous one; the response reports the
 // choice actually in use.
-func (m *Manager) startCore(ctx context.Context, req StartRequest) StartResponse {
+func (m *Manager) startCore(ctx context.Context, req StartRequest, origin startOrigin) StartResponse {
 	m.mu.RLock()
 	previous := m.spliceEnabled
 	wasOnline := m.xrayOnline
 	m.mu.RUnlock()
 
-	response, spliceChanged := m.startOnce(ctx, req)
+	response, spliceChanged := m.startOnce(ctx, req, origin)
 	if response.IsStarted || !spliceChanged || !wasOnline {
 		return response
 	}
@@ -49,6 +49,6 @@ func (m *Manager) startCore(ctx context.Context, req StartRequest) StartResponse
 	req.Internals.SpliceEnabled = &previous
 	req.Internals.ForceRestart = true
 	// The dashboard may have timed out by now; the rollback must still finish.
-	response, _ = m.startOnce(context.WithoutCancel(ctx), req)
+	response, _ = m.startOnce(context.WithoutCancel(ctx), req, origin)
 	return response
 }

@@ -6,8 +6,19 @@ import (
 	"github.com/12Jack21/remnaplus-alpine-node/internal/anytls"
 )
 
+type startOrigin uint8
+
+const (
+	panelStart startOrigin = iota
+	bootStart
+)
+
 // Start applies the dashboard configuration to Xray and to the AnyTLS helper.
-func (m *Manager) Start(ctx context.Context, req StartRequest) (response StartResponse) {
+func (m *Manager) Start(ctx context.Context, req StartRequest) StartResponse {
+	return m.start(ctx, req, panelStart)
+}
+
+func (m *Manager) start(ctx context.Context, req StartRequest, origin startOrigin) (response StartResponse) {
 	m.mu.RLock()
 	busy := m.startProcessing
 	m.mu.RUnlock()
@@ -17,13 +28,13 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (response StartRe
 	}
 	m.anytls.Start(req.Internals.Anytls, req.XrayConfig, func(config *anytls.Config) anytls.Outcome {
 		req.Internals.Anytls = config
-		response = m.startCore(ctx, req)
+		response = m.startCore(ctx, req, origin)
 		if response.IsStarted {
 			return anytls.Started
 		}
 		m.mu.RLock()
 		defer m.mu.RUnlock()
-		if m.xrayOnline {
+		if m.xrayOnline || (origin == bootStart && (m.bootRetired || ctx.Err() != nil)) {
 			return anytls.Unchanged
 		}
 		return anytls.Stopped

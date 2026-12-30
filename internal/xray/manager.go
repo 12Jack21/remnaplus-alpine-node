@@ -68,6 +68,7 @@ type Manager struct {
 	xrayVersion      *string
 	xrayOnline       bool
 	startProcessing  bool
+	bootRetired      bool // A successful apply or stop ends recovery for this process.
 	lastStartRequest *StartRequest
 	currentConfig    map[string]any
 	// currentConfigJSON caches the serialized form served via the internal
@@ -221,7 +222,7 @@ func (m *Manager) torrentBlockerOptions() TorrentBlockerOptions {
 }
 
 // startOnce runs one start attempt; spliceChanged reports whether it replaced the splice choice.
-func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response StartResponse, spliceChanged bool) {
+func (m *Manager) startOnce(ctx context.Context, req StartRequest, origin startOrigin) (response StartResponse, spliceChanged bool) {
 	log.Printf("xray/start received (forceRestart=%v)", req.Internals.ForceRestart)
 
 	if err := os.MkdirAll(m.logDir, 0o755); err != nil {
@@ -250,6 +251,11 @@ func (m *Manager) startOnce(ctx context.Context, req StartRequest) (response Sta
 		return m.startResponse(false, &message), spliceChanged
 	}
 	defer m.lifecycleMu.Unlock()
+
+	// An earlier check cannot cover a stop or full apply while waiting for the helper.
+	if origin == bootStart && (m.bootRecoveryDone() || ctx.Err() != nil) {
+		return StartResponse{}, false
+	}
 
 	fullConfig := generateAPIConfig(req.XrayConfig, m.xtlsSocket, m.torrentBlockerOptions(), m.warpProbePort)
 	managedPumps := configureManagedLogPaths(fullConfig, m.logDir)
@@ -368,6 +374,7 @@ func (m *Manager) grpcStartupTimeout() time.Duration {
 func (m *Manager) persistStartRequest(req StartRequest) {
 	reqCopy := req
 	m.mu.Lock()
+	m.bootRetired = true
 	m.lastStartRequest = &reqCopy
 	m.mu.Unlock()
 
@@ -437,6 +444,7 @@ func (m *Manager) stopCore(clearPersist bool) StopResponse {
 		m.flushPersistedStart()
 	}
 	m.mu.Lock()
+	m.bootRetired = true
 	err := m.stopProcessLocked(true)
 	if clearPersist {
 		m.lastStartRequest = nil
@@ -464,39 +472,12 @@ func (m *Manager) RestoreOnBoot(ctx context.Context) {
 	case <-timer.C:
 	}
 
-	req, err := loadPersistedStart(m.dataDir)
-	if err != nil {
-		log.Printf("warning: load persisted xray config: %v", err)
-		return
-	}
-	if req == nil {
-		log.Printf("no persisted xray config at %s (Panel must xray/start once before reboot auto-restore)", filepath.Join(m.dataDir, persistedStartFile))
-		return
-	}
-	touched, err := loadTouchedUsers(m.dataDir)
-	if err != nil {
-		// Without the change log the saved clients cannot be trusted; wait for the Panel.
-		log.Printf("warning: load user change log, not restoring rw-core: %v", err)
-		return
-	}
-	if dropped := stripTouchedClients(req.XrayConfig, touched); dropped > 0 {
-		log.Printf("restore: dropped %d client entries changed after the last Panel start; the Panel re-adds current users", dropped)
-	}
-
 	const maxAttempts = 10
 	retryInterval := 2 * time.Second
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		log.Printf("restoring rw-core from persisted config (attempt %d/%d)", attempt, maxAttempts)
-		resp := m.Start(ctx, *req)
-		if resp.IsStarted {
-			log.Printf("restore rw-core succeeded on attempt %d", attempt)
+		if m.bootRecoveryDone() || ctx.Err() != nil || m.restoreSaved(ctx, attempt) {
 			return
 		}
-		msg := "unknown error"
-		if resp.Error != nil {
-			msg = *resp.Error
-		}
-		log.Printf("restore rw-core failed (attempt %d/%d): %s", attempt, maxAttempts, msg)
 		if attempt == maxAttempts {
 			return
 		}
@@ -508,6 +489,57 @@ func (m *Manager) RestoreOnBoot(ctx context.Context) {
 		case <-timer.C:
 		}
 	}
+}
+
+func (m *Manager) bootRecoveryDone() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.bootRetired
+}
+
+// Reload both files after a busy response so touched users are filtered again.
+func (m *Manager) restoreSaved(ctx context.Context, attempt int) bool {
+	req, err := loadPersistedStart(m.dataDir)
+	if err != nil {
+		log.Printf("warning: load persisted xray config: %v", err)
+		return true
+	}
+	if req == nil {
+		log.Printf("no persisted xray config at %s (Panel must xray/start once before reboot auto-restore)", filepath.Join(m.dataDir, persistedStartFile))
+		return true
+	}
+	touched, err := loadTouchedUsers(m.dataDir)
+	if err != nil {
+		// Without the change log the saved clients cannot be trusted; wait for the Panel.
+		log.Printf("warning: load user change log, not restoring rw-core: %v", err)
+		return true
+	}
+	if dropped := stripTouchedClients(req.XrayConfig, touched); dropped > 0 {
+		log.Printf("restore: dropped %d client entries changed after the last Panel start; the Panel re-adds current users", dropped)
+	}
+
+	log.Printf("restoring rw-core from persisted config (attempt %d/10)", attempt)
+	return m.restoreAttempt(ctx, *req)
+}
+
+// Only retry an eligible failure. Never race the binary selection and rollback.
+func (m *Manager) restoreAttempt(ctx context.Context, req StartRequest) bool {
+	if !m.coreSwitchMu.TryLock() {
+		return false
+	}
+	defer m.coreSwitchMu.Unlock()
+	resp := m.start(ctx, req, bootStart)
+	if resp.IsStarted {
+		log.Printf("restore rw-core succeeded")
+		return true
+	}
+	if m.bootRecoveryDone() || ctx.Err() != nil {
+		return true
+	}
+	if resp.Error != nil {
+		log.Printf("restore rw-core failed: %s", *resp.Error)
+	}
+	return false
 }
 
 func (m *Manager) Health() HealthResponse {
