@@ -19,3 +19,6 @@ require (
 	golang.org/x/crypto v0.48.0 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 )
+
+// v0.0.13 with one fix, see third_party/README.md.
+replace github.com/anytls/sing-anytls v0.0.13 => ./third_party/sing-anytls

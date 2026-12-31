@@ -32,6 +32,7 @@ Both node types build it from here. The native node embeds it (`internal/anytls`
 | `pacer.go` | Collects small pieces during bulk transfers, which saves CPU. The wait follows the speed, at most 4 ms |
 | `proxyproto.go`, `peer_*.go` | Real address, check of the socket's owner |
 | `decoy.go` | The website a visitor without a login sees |
+| `third_party/` | `sing-anytls` v0.0.13 with one fix |
 | `main.go` | Flags and the control socket (`GET /status`, `PUT /state`) |
 
 ## Test
@@ -40,12 +41,12 @@ The tests need Linux. Run them on capped `bero`:
 
 ```bash
 go vet ./... && go test ./...
-go test -race -skip TestLargeDownload ./...
+go test -race ./...
 ```
 
 After a change to `pacer.go`, `relay.go` or `recordWriter`, also compare the cost with [`check_anytls_performance.sh`](../../deploy/tests/anytls-performance/README.md).
 
-The race run leaves out one test, because it finds a known race inside `sing-anytls` (`Stream.dieErr`), which sing-box has too.
+`TestLargeDownload` also guards the fix in our [copy of `sing-anytls`](third_party/README.md): run it with `-race`.
 
 ## License
 

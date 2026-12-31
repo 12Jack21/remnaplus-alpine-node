@@ -64,7 +64,7 @@ archive_dir() {
 
 # The helper's version is a hash of its source, as in node/Dockerfile.
 helper_root="$repo_root/anytls-helper"
-helper_version="$(cd "$helper_root" && LC_ALL=C ls -1 go.mod go.sum *.go | sed '/_test\.go$/d' | xargs sha256sum | sha256sum | cut -c1-12)"
+helper_version="$(cd "$helper_root" && { ls -1 go.mod go.sum *.go; find third_party -name '*.go' -o -name go.mod; } | sed '/_test\.go$/d' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)"
 
 for arch in amd64 arm64; do
   stage="$work_dir/binary-$arch"
